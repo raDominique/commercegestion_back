@@ -22,6 +22,7 @@ import { ShopAvailableModule } from './shop-available';
 import { TenderModule } from './tenders';
 import { MailModule } from 'src/shared/mail/mail.module';
 import { CartModule } from './cart/cart.module';
+import { ConventionModule } from './conventions';
 
 @Module({
   imports: [
@@ -45,6 +46,7 @@ import { CartModule } from './cart/cart.module';
     TenderModule,
     MailModule,
     CartModule,
+    ConventionModule,
   ],
   controllers: [AppController],
   providers: [AppService, UploadService],
