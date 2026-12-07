@@ -6,6 +6,7 @@ import {
   TransactionDocument,
   TransactionStatus,
   TransactionType,
+  CLOSED_WITHOUT_EFFECT_STATUSES,
 } from '../transactions/transactions.schema';
 import { Actif, ActifDocument } from '../actifs/actifs.schema';
 import { Passif, PassifDocument } from '../passifs/passifs.schema';
@@ -80,7 +81,15 @@ export class LedgerDisplayService {
           },
           {
             $or: [
-              { status: { $in: ['APPROVED', 'REJECTED'] } },
+              {
+                status: {
+                  $in: [
+                    TransactionStatus.APPROVED,
+                    TransactionStatus.AWAITING_CONFIRMATION,
+                    ...CLOSED_WITHOUT_EFFECT_STATUSES,
+                  ],
+                },
+              },
               {
                 status: TransactionStatus.PENDING,
                 type: TransactionType.RETRAIT,
@@ -105,18 +114,20 @@ export class LedgerDisplayService {
 
     // 2. Transformer les transactions en mouvements comptables
     for (const tx of transactions) {
-      // Transaction rejetée → entrée informative sans impact stock
-      if (tx.status === TransactionStatus.REJECTED) {
+      // Transaction rejetée ou annulée → entrée informative sans impact stock
+      if (CLOSED_WITHOUT_EFFECT_STATUSES.includes(tx.status)) {
+        const closedTitle =
+          tx.status === TransactionStatus.CANCELLED ? 'ANNULÉ' : 'REJETÉ';
         const rejectedActif = this.mapMovement(
           tx,
-          'REJETÉ',
+          closedTitle,
           tx.quantite,
           'ACTIF',
           tx.siteOrigineId,
         );
         const rejectedPassif = this.mapMovement(
           tx,
-          'REJETÉ',
+          closedTitle,
           tx.quantite,
           'PASSIF',
           tx.siteOrigineId,
@@ -133,6 +144,10 @@ export class LedgerDisplayService {
       const isPendingWithdrawal =
         tx.status === TransactionStatus.PENDING &&
         tx.type === TransactionType.RETRAIT;
+      // Retrait validé par le détenteur, réception pas encore confirmée :
+      // les mouvements sont appliqués, la marchandise est en attente à destination.
+      const isAwaitingConfirmation =
+        tx.status === TransactionStatus.AWAITING_CONFIRMATION;
 
       // --- Logique ACTIF ---
       if (tx.type === TransactionType.INITIALISATION) {
@@ -208,7 +223,9 @@ export class LedgerDisplayService {
               tx,
               isPendingWithdrawal
                 ? 'RETRAIT (RÉCEPTION EN ATTENTE)'
-                : 'RETRAIT (APPROUVÉ)',
+                : isAwaitingConfirmation
+                  ? 'RETRAIT (EN ATTENTE DE CONFIRMATION)'
+                  : 'RETRAIT (APPROUVÉ)',
               tx.quantite,
               'ACTIF',
               tx.siteDestinationId,
@@ -242,6 +259,7 @@ export class LedgerDisplayService {
     type: string,
     siteObj: any,
   ) {
+    const { status } = tx as { status?: TransactionStatus };
     return {
       dateTime: tx.approvedAt || tx.createdAt || new Date(),
       transactionId: tx._id.toString(),
@@ -260,6 +278,8 @@ export class LedgerDisplayService {
       movementType: type,
       isRejected: false,
       isPending: tx.status === TransactionStatus.PENDING,
+      isAwaitingConfirmation:
+        status === TransactionStatus.AWAITING_CONFIRMATION,
     };
   }
 

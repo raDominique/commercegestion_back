@@ -7,8 +7,10 @@ import { TransactionStatus } from './transactions.schema';
 
 describe('TransactionsService approval', () => {
   it('keeps a transaction pending when its accounting movements fail', async () => {
+    const recipientId = new Types.ObjectId();
     const transaction: any = {
       status: TransactionStatus.PENDING,
+      recipientId,
       save: jest.fn(),
     };
     const transactionModel: any = {
@@ -33,9 +35,11 @@ describe('TransactionsService approval', () => {
       .mockRejectedValue(new Error('Impossible de créer les écritures'));
 
     await expect(
-      service.approveTransaction('transaction-id', {
-        approuveurId: new Types.ObjectId().toString(),
-      }),
+      service.approveTransaction(
+        'transaction-id',
+        {},
+        { userId: recipientId.toString(), isAdmin: false },
+      ),
     ).rejects.toThrow('Impossible de créer les écritures');
 
     expect(transaction.save).not.toHaveBeenCalled();

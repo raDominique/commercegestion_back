@@ -2,6 +2,7 @@ import { PaginationResult } from './../../shared/interfaces/pagination.interface
 import {
   Injectable,
   BadRequestException,
+  ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -35,7 +36,10 @@ import { ReturnAllDto, WithdrawableQueryDto } from './dto/return-all.dto';
 import { BulkResult, runBulk } from '../../shared/bulk';
 import { ActifsService } from '../actifs/actifs.service';
 import { PassifsService } from '../passifs/passifs.service';
-import { MailService } from '../../shared/mail/mail.service';
+import {
+  MailService,
+  OperationMailParams,
+} from '../../shared/mail/mail.service';
 import { ProductService } from '../products/products.service';
 import { StockService } from '../stock/stock.service';
 import { MovementType } from '../stock/stock-movement.schema';
@@ -63,6 +67,43 @@ export interface WithdrawablePosition {
   soldeDepose: number | null;
   quantiteRetirable: number;
   prixUnitaire: number;
+}
+
+/** Paramètres d'un transfert de droit (voir applyRightTransfer). */
+export interface RightTransferParams {
+  detentaireId: string;
+  depotId: string;
+  productId: string;
+  fromId: string;
+  toId: string;
+  quantite: number;
+}
+
+/**
+ * Transaction dont les mouvements sont déjà appliqués (échange public,
+ * échéance de convention) : elle est enregistrée directement APPROVED.
+ */
+export interface AppliedTransactionInput {
+  transactionNumber?: string;
+  type: TransactionType;
+  initiatorId: string;
+  recipientId: string;
+  productId: string;
+  siteOrigineId: string;
+  siteDestinationId: string;
+  quantite: number;
+  detentaireId: string;
+  ayantDroitId: string;
+  contrepartieId?: string;
+  rapportEchange?: number;
+  observations?: string;
+  metadata?: Record<string, unknown>;
+}
+
+/** Utilisateur authentifié qui agit sur une transaction. */
+export interface TransactionActor {
+  userId: string;
+  isAdmin: boolean;
 }
 
 @Injectable()
@@ -93,8 +134,78 @@ export class TransactionsService {
    * - Plus court qu'UUID
    * - Lisible
    */
-  private generateTransactionNumber(): string {
+  generateTransactionNumber(): string {
     return ulid();
+  }
+
+  /**
+   * Transfert d'un droit sur un dépôt, sans mouvement physique : `fromId`
+   * cède `quantite` de `productId` détenu par `detentaireId` sur `depotId`
+   * à `toId`. Le détenteur reste débiteur ; seul son créancier change.
+   *
+   * Brique commune au virement de droit, à l'échange public et aux
+   * échéances de convention. N'enregistre aucune transaction.
+   */
+  async applyRightTransfer(params: RightTransferParams): Promise<void> {
+    const { detentaireId, depotId, productId, fromId, toId, quantite } = params;
+
+    await this.actifsService.transferAyantDroitWithinDetentaire({
+      detentaireId,
+      depotId,
+      productId,
+      fromAyantDroitId: fromId,
+      toAyantDroitId: toId,
+      quantite,
+      prixUnitaire: 0,
+    });
+
+    await this.passifsService.decreasePassifByCreditor(
+      detentaireId,
+      productId,
+      fromId,
+      quantite,
+    );
+    await this.passifsService.addOrIncreasePassif(
+      detentaireId,
+      depotId,
+      productId,
+      quantite,
+      toId,
+    );
+  }
+
+  /**
+   * Enregistre au grand livre une transaction dont les mouvements ont déjà
+   * été appliqués par l'appelant. Aucune notification n'est envoyée.
+   */
+  async recordAppliedTransaction(
+    input: AppliedTransactionInput,
+  ): Promise<TransactionDocument> {
+    const transaction = new this.transactionModel({
+      transactionNumber:
+        input.transactionNumber ?? this.generateTransactionNumber(),
+      type: input.type,
+      status: TransactionStatus.APPROVED,
+      initiatorId: new Types.ObjectId(input.initiatorId),
+      recipientId: new Types.ObjectId(input.recipientId),
+      productId: new Types.ObjectId(input.productId),
+      siteOrigineId: new Types.ObjectId(input.siteOrigineId),
+      siteDestinationId: new Types.ObjectId(input.siteDestinationId),
+      quantite: input.quantite,
+      prixUnitaire: null,
+      contrepartieId: input.contrepartieId
+        ? new Types.ObjectId(input.contrepartieId)
+        : null,
+      rapportEchange: input.rapportEchange ?? null,
+      detentaire: new Types.ObjectId(input.detentaireId),
+      ayant_droit: new Types.ObjectId(input.ayantDroitId),
+      observations: input.observations ?? null,
+      isActive: true,
+      approvedAt: new Date(),
+      approuveurId: new Types.ObjectId(input.initiatorId),
+      metadata: input.metadata ?? {},
+    });
+    return transaction.save();
   }
 
   /**
@@ -376,7 +487,14 @@ export class TransactionsService {
       this.transactionModel
         .find({
           type: TransactionType.RETRAIT,
-          status: TransactionStatus.APPROVED,
+          // La marchandise a quitté le détenteur dès sa validation, même si
+          // la réception n'est pas encore confirmée.
+          status: {
+            $in: [
+              TransactionStatus.APPROVED,
+              TransactionStatus.AWAITING_CONFIRMATION,
+            ],
+          },
           ayant_droit: new Types.ObjectId(ayantDroitId),
           detentaire: new Types.ObjectId(detentaireId),
           productId: new Types.ObjectId(productId),
@@ -684,32 +802,16 @@ export class TransactionsService {
   ): Promise<PaginationResult<TransactionDocument>> {
     const transactionNumber = this.generateTransactionNumber();
 
-    // Validation: X doit avoir assez de quantité sur l'actif déposé chez Y au site indiqué
-    // (Actif identifié par detentaireId=userId, depotId=siteId, productId, ayant_droit=initiatorId)
-    await this.actifsService.transferAyantDroitWithinDetentaire({
+    // X doit avoir assez de quantité disponible sur l'actif déposé chez Y au
+    // site indiqué. Le détenteur reste débiteur ; seul le créancier change.
+    await this.applyRightTransfer({
       detentaireId: dto.detentaireId,
       depotId: dto.siteId,
       productId: dto.productId,
-      fromAyantDroitId: initiatorId,
-      toAyantDroitId: dto.beneficiaryId,
+      fromId: initiatorId,
+      toId: dto.beneficiaryId,
       quantite: dto.quantite,
-      prixUnitaire: 0,
     });
-
-    // Le détenteur reste débiteur. Seul le créancier (l'ayant-droit) change.
-    await this.passifsService.decreasePassifByCreditor(
-      dto.detentaireId,
-      dto.productId,
-      initiatorId,
-      dto.quantite,
-    );
-    await this.passifsService.addOrIncreasePassif(
-      dto.detentaireId,
-      dto.siteId,
-      dto.productId,
-      dto.quantite,
-      dto.beneficiaryId,
-    );
 
     const transaction = new this.transactionModel({
       transactionNumber,
@@ -809,16 +911,17 @@ export class TransactionsService {
    */
   async approveTransactionsBulk(
     dto: BulkApproveTransactionsDto,
-    approuveurId: string,
+    actor: TransactionActor,
   ): Promise<BulkResult<TransactionDocument>> {
     return runBulk(
       dto.ids,
       async (id) =>
         this.firstTransaction(
-          await this.approveTransaction(id, {
-            approuveurId,
-            observations: dto.observations,
-          }),
+          await this.approveTransaction(
+            id,
+            { observations: dto.observations },
+            actor,
+          ),
         ),
       { idOf: (id) => id },
     );
@@ -830,16 +933,17 @@ export class TransactionsService {
    */
   async rejectTransactionsBulk(
     dto: BulkRejectTransactionsDto,
-    approuveurId: string,
+    actor: TransactionActor,
   ): Promise<BulkResult<TransactionDocument>> {
     return runBulk(
       dto.ids,
       async (id) =>
         this.firstTransaction(
-          await this.rejectTransaction(id, {
-            approuveurId,
-            motifRejet: dto.motifRejet,
-          }),
+          await this.rejectTransaction(
+            id,
+            { motifRejet: dto.motifRejet },
+            actor,
+          ),
         ),
       { idOf: (id) => id },
     );
@@ -857,17 +961,25 @@ export class TransactionsService {
 
   /**
    * Approuve une transaction
-   * Cela génère les mouvements d'actifs et de passifs correspondants
+   * Cela génère les mouvements d'actifs et de passifs correspondants.
+   * Seul le destinataire (ou un Admin) peut approuver.
+   *
+   * RETRAIT chez un autre détenteur : l'approbation libère la marchandise
+   * mais la transaction passe en AWAITING_CONFIRMATION ; elle ne devient
+   * APPROVED qu'à la confirmation de réception par le retrayant.
    */
   async approveTransaction(
     transactionId: string,
     approveDto: ApproveTransactionDto,
+    actor: TransactionActor,
   ): Promise<PaginationResult<TransactionDocument>> {
     const transaction = await this.transactionModel.findById(transactionId);
 
     if (!transaction) {
       throw new NotFoundException(`Transaction ${transactionId} not found`);
     }
+
+    this.assertCanDecide(transaction, actor);
 
     if (transaction.status !== TransactionStatus.PENDING) {
       throw new BadRequestException(
@@ -879,8 +991,10 @@ export class TransactionsService {
     // créées avant de rendre la transaction APPROVED persistante : autrement,
     // une erreur pendant applyTransactionMovements fait disparaître le dépôt de
     // la liste PENDING sans créer les actifs/passifs correspondants.
-    transaction.status = TransactionStatus.APPROVED;
-    transaction.approuveurId = new Types.ObjectId(approveDto.approuveurId);
+    transaction.status = this.requiresReceptionConfirmation(transaction)
+      ? TransactionStatus.AWAITING_CONFIRMATION
+      : TransactionStatus.APPROVED;
+    transaction.approuveurId = new Types.ObjectId(actor.userId);
     transaction.approvedAt = new Date();
 
     if (approveDto.observations) {
@@ -895,37 +1009,48 @@ export class TransactionsService {
     // (processDepot gère déjà confirmPendingActif pour les dépôts)
     await this.applyTransactionMovements(transaction);
 
-    // Ne persister le statut APPROVED qu'une fois tous les mouvements appliqués.
+    // Ne persister le nouveau statut qu'une fois tous les mouvements appliqués.
     const updatedTransaction = await transaction.save();
 
     // Envoyer la notification d'approbation (fire-and-forget)
-    this.sendApprovalNotification(
-      updatedTransaction,
-      approveDto.approuveurId,
-    ).catch((error) => {
-      console.error('Failed to send approval notification:', error);
-    });
+    this.sendApprovalNotification(updatedTransaction, actor.userId).catch(
+      (error) => {
+        console.error('Failed to send approval notification:', error);
+      },
+    );
+
+    if (updatedTransaction.status === TransactionStatus.AWAITING_CONFIRMATION) {
+      this.notifyAwaitingConfirmation(updatedTransaction).catch((error) =>
+        console.error('Failed to send confirmation request:', error),
+      );
+    }
 
     return {
       status: 'success',
-      message: 'Transaction approuvée avec succès et mouvements appliqués',
+      message:
+        updatedTransaction.status === TransactionStatus.AWAITING_CONFIRMATION
+          ? 'Retrait validé par le détenteur ; en attente de la confirmation de réception'
+          : 'Transaction approuvée avec succès et mouvements appliqués',
       data: [updatedTransaction],
       total: 1,
     };
   }
 
   /**
-   * Rejette une transaction
+   * Rejette une transaction. Seul le destinataire (ou un Admin) peut rejeter.
    */
   async rejectTransaction(
     transactionId: string,
     rejectDto: RejectTransactionDto,
+    actor: TransactionActor,
   ): Promise<PaginationResult<TransactionDocument>> {
     const transaction = await this.transactionModel.findById(transactionId);
 
     if (!transaction) {
       throw new NotFoundException(`Transaction ${transactionId} not found`);
     }
+
+    this.assertCanDecide(transaction, actor);
 
     if (transaction.status !== TransactionStatus.PENDING) {
       throw new BadRequestException(
@@ -934,12 +1059,215 @@ export class TransactionsService {
     }
 
     transaction.status = TransactionStatus.REJECTED;
-    transaction.approuveurId = new Types.ObjectId(rejectDto.approuveurId);
+    transaction.approuveurId = new Types.ObjectId(actor.userId);
     transaction.motifRejet = rejectDto.motifRejet;
     transaction.approvedAt = new Date();
 
     const updatedTransaction = await transaction.save();
 
+    await this.releaseReservations(transaction);
+
+    // Envoyer la notification de rejet (fire-and-forget)
+    this.sendRejectionNotification(
+      updatedTransaction,
+      rejectDto.motifRejet,
+      actor.userId,
+    ).catch((error) => {
+      console.error('Failed to send rejection notification:', error);
+    });
+
+    return {
+      status: 'success',
+      message: 'Transaction rejetée avec succès',
+      data: [updatedTransaction],
+      total: 1,
+    };
+  }
+
+  /**
+   * Annule une transaction PENDING. Réservé à son initiateur, tant que le
+   * destinataire n'a pas statué. Les réservations sont libérées comme pour
+   * un rejet.
+   */
+  async cancelTransaction(
+    transactionId: string,
+    userId: string,
+    motif?: string,
+  ): Promise<PaginationResult<TransactionDocument>> {
+    if (!Types.ObjectId.isValid(transactionId)) {
+      throw new BadRequestException('Identifiant de transaction invalide');
+    }
+
+    // Passage de statut atomique : deux annulations (ou une annulation et une
+    // approbation) simultanées ne peuvent pas réussir toutes les deux.
+    const cancelled = await this.transactionModel.findOneAndUpdate(
+      {
+        _id: new Types.ObjectId(transactionId),
+        initiatorId: new Types.ObjectId(userId),
+        status: TransactionStatus.PENDING,
+      },
+      {
+        $set: {
+          status: TransactionStatus.CANCELLED,
+          cancelledAt: new Date(),
+          motifAnnulation: motif?.trim() || null,
+        },
+      },
+      { new: true },
+    );
+
+    if (!cancelled) {
+      const existing = await this.transactionModel.findById(transactionId);
+      if (!existing) {
+        throw new NotFoundException(`Transaction ${transactionId} not found`);
+      }
+      if (existing.initiatorId?.toString() !== userId) {
+        throw new ForbiddenException(
+          "Seul l'initiateur peut annuler cette transaction",
+        );
+      }
+      throw new BadRequestException(
+        `Impossible d'annuler une transaction au statut ${existing.status}`,
+      );
+    }
+
+    await this.releaseReservations(cancelled);
+
+    this.sendCancellationNotification(cancelled).catch((error) =>
+      console.error('Failed to send cancellation notification:', error),
+    );
+
+    return {
+      status: 'success',
+      message: 'Transaction annulée',
+      data: [cancelled],
+      total: 1,
+    };
+  }
+
+  /**
+   * Troisième étape d'un retrait : le retrayant confirme avoir reçu la
+   * marchandise. La quantité arrivée au site de destination cesse d'être
+   * « en attente » et la transaction devient APPROVED.
+   */
+  async confirmReception(
+    transactionId: string,
+    userId: string,
+  ): Promise<PaginationResult<TransactionDocument>> {
+    if (!Types.ObjectId.isValid(transactionId)) {
+      throw new BadRequestException('Identifiant de transaction invalide');
+    }
+
+    const filter = {
+      _id: new Types.ObjectId(transactionId),
+      initiatorId: new Types.ObjectId(userId),
+      status: TransactionStatus.AWAITING_CONFIRMATION,
+    };
+
+    const transaction = await this.transactionModel.findOne(filter);
+    if (!transaction) {
+      const existing = await this.transactionModel.findById(transactionId);
+      if (!existing) {
+        throw new NotFoundException(`Transaction ${transactionId} not found`);
+      }
+      if (existing.initiatorId?.toString() !== userId) {
+        throw new ForbiddenException(
+          'Seul le retrayant peut confirmer la réception',
+        );
+      }
+      throw new BadRequestException(
+        `Aucune réception à confirmer : la transaction est au statut ${existing.status}`,
+      );
+    }
+
+    // Réserver la confirmation avant de toucher aux actifs : une seconde
+    // confirmation simultanée échoue ici.
+    const confirmed = await this.transactionModel.findOneAndUpdate(
+      filter,
+      {
+        $set: {
+          status: TransactionStatus.APPROVED,
+          confirmedAt: new Date(),
+          confirmedBy: new Types.ObjectId(userId),
+        },
+      },
+      { new: true },
+    );
+    if (!confirmed) {
+      throw new BadRequestException('La réception a déjà été confirmée');
+    }
+
+    const ayantDroitId = transaction.ayant_droit.toString();
+    try {
+      await this.actifsService.confirmPendingActifAtDestination(
+        ayantDroitId,
+        transaction.siteDestinationId.toString(),
+        transaction.productId.toString(),
+        transaction.quantite,
+      );
+    } catch (error) {
+      // Revenir à l'état précédent pour permettre une nouvelle tentative.
+      await this.transactionModel.updateOne(
+        { _id: transaction._id, status: TransactionStatus.APPROVED },
+        {
+          $set: {
+            status: TransactionStatus.AWAITING_CONFIRMATION,
+            confirmedAt: null,
+            confirmedBy: null,
+          },
+        },
+      );
+      throw error;
+    }
+
+    this.sendReceptionConfirmedNotification(confirmed).catch((error) =>
+      console.error('Failed to send reception notification:', error),
+    );
+
+    return {
+      status: 'success',
+      message: 'Réception confirmée, retrait terminé',
+      data: [confirmed],
+      total: 1,
+    };
+  }
+
+  /**
+   * Seul le destinataire de la transaction, ou un Admin, peut l'approuver
+   * ou la rejeter.
+   */
+  private assertCanDecide(
+    transaction: TransactionDocument,
+    actor: TransactionActor,
+  ): void {
+    if (actor.isAdmin) return;
+    if (transaction.recipientId?.toString() !== actor.userId) {
+      throw new ForbiddenException(
+        'Seul le destinataire de la transaction ou un administrateur peut la valider ou la rejeter',
+      );
+    }
+  }
+
+  /**
+   * Un retrait chez un autre détenteur se termine par une confirmation de
+   * réception du retrayant. Un retrait de son propre stock n'en a pas besoin.
+   */
+  private requiresReceptionConfirmation(
+    transaction: TransactionDocument,
+  ): boolean {
+    return (
+      transaction.type === TransactionType.RETRAIT &&
+      transaction.detentaire?.toString() !== transaction.ayant_droit?.toString()
+    );
+  }
+
+  /**
+   * Libère ce qui avait été réservé à la création d'une transaction PENDING
+   * (rejet ou annulation).
+   */
+  private async releaseReservations(
+    transaction: TransactionDocument,
+  ): Promise<void> {
     // Libérer la réservation (en attente) si depot
     if (transaction.type === TransactionType.DEPOT) {
       await this.actifsService.releasePendingActif(
@@ -1038,22 +1366,6 @@ export class TransactionsService {
         }
       }
     }
-
-    // Envoyer la notification de rejet (fire-and-forget)
-    this.sendRejectionNotification(
-      updatedTransaction,
-      rejectDto.motifRejet,
-      rejectDto.approuveurId,
-    ).catch((error) => {
-      console.error('Failed to send rejection notification:', error);
-    });
-
-    return {
-      status: 'success',
-      message: 'Transaction rejetée avec succès',
-      data: [updatedTransaction],
-      total: 1,
-    };
   }
 
   /**
@@ -1229,7 +1541,23 @@ export class TransactionsService {
       }
 
       // 4. Alimenter le site de destination (le retrayant détient désormais).
-      if (transaction.destinationProvisioned === false) {
+      if (this.requiresReceptionConfirmation(transaction)) {
+        // Retrait chez un autre détenteur : la marchandise arrive « en
+        // attente » au site de destination. Elle n'est confirmée qu'à la
+        // réception (confirmReception). Les anciens retraits ont déjà été
+        // provisionnés en attente à leur création : rien à ajouter.
+        if (transaction.destinationProvisioned === false) {
+          await this.actifsService.addOrIncreaseActifEnAttente(
+            ayantDroitId,
+            destinationSiteId,
+            productId,
+            quantity,
+            unitPrice,
+            ayantDroitId,
+            ayantDroitId,
+          );
+        }
+      } else if (transaction.destinationProvisioned === false) {
         // Nouveau flux : rien n'a été provisionné à la création.
         await this.actifsService.addOrIncreaseActif(
           ayantDroitId,
@@ -1415,12 +1743,21 @@ export class TransactionsService {
     limit: number = 10,
   ): Promise<PaginationResult<TransactionDocument>> {
     const skip = (page - 1) * limit;
+    const userObjectId = new Types.ObjectId(recipientId);
+    // Ce que l'utilisateur doit faire : valider ou rejeter les demandes
+    // reçues, et confirmer la réception de ses retraits validés.
+    const filter = {
+      $or: [
+        { recipientId: userObjectId, status: TransactionStatus.PENDING },
+        {
+          initiatorId: userObjectId,
+          status: TransactionStatus.AWAITING_CONFIRMATION,
+        },
+      ],
+    };
 
     const data = await this.transactionModel
-      .find({
-        recipientId: new Types.ObjectId(recipientId),
-        status: TransactionStatus.PENDING,
-      })
+      .find(filter)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
@@ -1433,10 +1770,7 @@ export class TransactionsService {
       ])
       .exec();
 
-    const total = await this.transactionModel.countDocuments({
-      recipientId: new Types.ObjectId(recipientId),
-      status: TransactionStatus.PENDING,
-    });
+    const total = await this.transactionModel.countDocuments(filter);
 
     return {
       status: 'success',
@@ -2197,6 +2531,109 @@ export class TransactionsService {
         globalError instanceof Error ? globalError.message : 'Inconnue';
       console.error(`Erreur globale sendCreationNotification: ${errorMessage}`);
     }
+  }
+
+  /**
+   * Prévient un membre par mail et par WebSocket. Ne lève jamais : une
+   * notification ratée ne doit pas défaire l'opération.
+   */
+  /**
+   * Prévient un membre par mail (gabarit générique) et en temps réel.
+   * N'échoue jamais : une notification perdue ne doit pas annuler l'opération.
+   */
+  async notifyMember(
+    userId: string | undefined,
+    notification: Omit<OperationMailParams, 'recipientName'>,
+  ): Promise<void> {
+    if (!userId) return;
+    try {
+      const user = await this.usersService.getById(userId);
+      if (user.userEmail) {
+        await this.mailService.notificationOperation(user.userEmail, {
+          ...notification,
+          recipientName: user.userName,
+        });
+      }
+    } catch (error) {
+      console.error(
+        `Mail de notification non envoyé à ${userId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    await this.notificationsService
+      .notifyUser(userId, notification.title, notification.message)
+      .catch((error) => console.error('WS notify failed:', error));
+  }
+
+  /** Nom du produit et lignes de détail communes aux notifications. */
+  private async describeTransaction(transaction: TransactionDocument): Promise<{
+    productName: string;
+    details: { label: string; value: string | number }[];
+  }> {
+    const product = await this.productService.findById(
+      transaction.productId.toString(),
+    );
+    const productName = product?.data?.[0]?.productName || 'Produit';
+    return {
+      productName,
+      details: [
+        {
+          label: 'Type',
+          value: this.getTransactionTypeLabel(transaction.type),
+        },
+        { label: 'Produit', value: productName },
+        { label: 'Quantité', value: transaction.quantite },
+      ],
+    };
+  }
+
+  /** Le destinataire n'a plus rien à faire : l'initiateur a annulé. */
+  private async sendCancellationNotification(
+    transaction: TransactionDocument,
+  ): Promise<void> {
+    if (this.isSelfTransaction(transaction)) return;
+    const { productName, details } =
+      await this.describeTransaction(transaction);
+    const label = this.getTransactionTypeLabel(transaction.type, false);
+    await this.notifyMember(transaction.recipientId?.toString(), {
+      title: `${label} annulé`,
+      tone: 'warning',
+      message: `La demande de ${label.toLowerCase()} de ${transaction.quantite} ${productName} a été annulée par son initiateur. Aucune action n'est plus attendue de votre part.`,
+      reference: transaction.transactionNumber,
+      details,
+      reason: transaction.motifAnnulation || undefined,
+    });
+  }
+
+  /** Le détenteur a validé un retrait : le retrayant doit confirmer la réception. */
+  private async notifyAwaitingConfirmation(
+    transaction: TransactionDocument,
+  ): Promise<void> {
+    const { productName, details } =
+      await this.describeTransaction(transaction);
+    await this.notifyMember(transaction.initiatorId?.toString(), {
+      title: 'Retrait validé : confirmez la réception',
+      tone: 'info',
+      message: `Le détenteur a validé votre retrait de ${transaction.quantite} ${productName}. Le retrait sera terminé quand vous aurez confirmé la réception.`,
+      reference: transaction.transactionNumber,
+      details,
+      actionText:
+        'Confirmez la réception dans « Transactions à valider » dès que la marchandise vous a été remise.',
+    });
+  }
+
+  /** Le retrayant a confirmé la réception : le détenteur en est informé. */
+  private async sendReceptionConfirmedNotification(
+    transaction: TransactionDocument,
+  ): Promise<void> {
+    const { productName, details } =
+      await this.describeTransaction(transaction);
+    await this.notifyMember(transaction.detentaire?.toString(), {
+      title: 'Réception confirmée',
+      tone: 'success',
+      message: `Le retrayant a confirmé la réception de ${transaction.quantite} ${productName}. Le retrait est terminé.`,
+      reference: transaction.transactionNumber,
+      details,
+    });
   }
 
   /** L'initiateur est aussi le destinataire (auto-retrait, dépôt vers soi). */
