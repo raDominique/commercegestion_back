@@ -1,5 +1,4 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { Types } from 'mongoose';
 import { ActifsService } from '../../v1/actifs/actifs.service';
 import { PassifsService } from '../../v1/passifs/passifs.service';
 
@@ -137,21 +136,58 @@ export class MovementsService {
       prixUnitaire,
     });
 
-    await this.passifsService.transferDebtorByCreditor({
-      fromDebtorId: detentaireId,
-      toDebtorId: detentaireId,
-      productId,
-      creancierId: detentaireId,
-      quantite,
+    await this.changeCreditor({
+      detentaireId,
       depotId,
+      productId,
+      fromCreancierId: fromAyantDroitId,
+      toCreancierId: toAyantDroitId,
+      quantite,
     });
 
     return { status: 'success', message: 'Virement de droit appliqué' };
   }
 
   /**
+   * Le détenteur reste débiteur ; seule la personne à qui il doit la
+   * marchandise change. Sans effet sur la part que le détenteur possède
+   * lui-même (pas de dette envers soi).
+   */
+  private async changeCreditor(params: {
+    detentaireId: string;
+    depotId: string;
+    productId: string;
+    fromCreancierId: string;
+    toCreancierId: string;
+    quantite: number;
+  }): Promise<void> {
+    const {
+      detentaireId,
+      depotId,
+      productId,
+      fromCreancierId,
+      toCreancierId,
+      quantite,
+    } = params;
+    await this.passifsService.decreasePassifByCreditor(
+      detentaireId,
+      productId,
+      fromCreancierId,
+      quantite,
+    );
+    await this.passifsService.addOrIncreasePassif(
+      detentaireId,
+      depotId,
+      productId,
+      quantite,
+      toCreancierId,
+    );
+  }
+
+  /**
    * Échange de deux actifs entre deux membres.
-   * Les passifs impactés sont ceux des détenteurs (W et Y), pas des échangeurs.
+   * Les passifs impactés sont ceux des détenteurs (W et Y), pas des échangeurs :
+   * W doit désormais A à l'acheteur, Y doit désormais B au vendeur.
    */
   async exchange(params: {
     acheteurId: string;
@@ -195,16 +231,14 @@ export class MovementsService {
       prixUnitaire: 0,
     });
 
-    if (detentaireAId !== vendeurId || detentaireAId !== acheteurId) {
-      await this.passifsService.transferDebtorByCreditor({
-        fromDebtorId: vendeurId,
-        toDebtorId: acheteurId,
-        productId: productAId,
-        creancierId: detentaireAId,
-        quantite: quantiteA,
-        depotId: depotAId,
-      });
-    }
+    await this.changeCreditor({
+      detentaireId: detentaireAId,
+      depotId: depotAId,
+      productId: productAId,
+      fromCreancierId: vendeurId,
+      toCreancierId: acheteurId,
+      quantite: quantiteA,
+    });
 
     // B : acheteur -> vendeur, détenteur B inchangé
     await this.actifsService.transferAyantDroitWithinDetentaire({
@@ -217,16 +251,14 @@ export class MovementsService {
       prixUnitaire: 0,
     });
 
-    if (detentaireBId !== acheteurId || detentaireBId !== vendeurId) {
-      await this.passifsService.transferDebtorByCreditor({
-        fromDebtorId: acheteurId,
-        toDebtorId: vendeurId,
-        productId: productBId,
-        creancierId: detentaireBId,
-        quantite: quantiteB,
-        depotId: depotBId,
-      });
-    }
+    await this.changeCreditor({
+      detentaireId: detentaireBId,
+      depotId: depotBId,
+      productId: productBId,
+      fromCreancierId: acheteurId,
+      toCreancierId: vendeurId,
+      quantite: quantiteB,
+    });
 
     return { status: 'success', message: 'Échange appliqué' };
   }
