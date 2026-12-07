@@ -43,6 +43,16 @@ Exemples de `title` / `message` :
 | Création RETRAIT | "Nouveau Retrait" | "Vous avez reçu un retrait de 100 kg de Maïs (2026-08-27-15-30-00-DEF456)" |
 | Approbation DÉPÔT | "Dépôt approuvé" | "Votre dépôt de 1 500 kg de Riz a été approuvé par Jean DUPONT (2026-08-27-15-30-00-ABC123)" |
 | Rejet RETRAIT | "Retrait rejeté" | "Votre retrait de 100 kg de Maïs a été rejeté par Jean DUPONT : Stock insuffisant (2026-08-27-15-30-00-DEF456)" |
+| Annulation par l'initiateur | "Dépôt annulé", "Retrait annulé"… | Prévient le destinataire ; le motif est repris dans le mail |
+| Retrait validé par le détenteur | "Retrait validé : confirmez la réception" | Invite le retrayant à confirmer la réception |
+| Réception confirmée | "Réception confirmée" | Prévient le détenteur |
+| Achat sur une offre d'échange | "Échange réalisé" | Message propre au rôle (vendeur, acheteur, détenteurs W et Y) |
+| Convention soumise | "Convention à signer" | Parties prenantes autres que l'initiateur |
+| Convention signée par tous | "Convention active" | Toutes les parties |
+| Convention refusée / annulée | "Convention refusée" / "Convention annulée" | Autres parties (et initiateur pour un refus) |
+| Échéance exécutée | "Échéance n°N exécutée" | Créancier, et détenteur s'il n'est ni débiteur ni créancier |
+
+Ces nouvelles notifications partent aussi par mail (gabarit `operation-notification.hbs`).
 
 ### 2. `admin_event` (admins uniquement)
 Émis pour les alertes système (nouvelle inscription, erreur critique, etc.).
@@ -99,6 +109,14 @@ export function useNotifications(userId, userAccess) {
 | `POST /api/v1/transactions/vente` | `notification` → acheteur + vendeur |
 | `PATCH /api/v1/transactions/:id/approve` | `notification` → destinataire + initiateur |
 | `PATCH /api/v1/transactions/:id/reject` | `notification` → destinataire + initiateur |
+| `PATCH /api/v1/transactions/:id/cancel` | `notification` → destinataire |
+| `PATCH /api/v1/transactions/:id/approve` (retrait chez un tiers) | `notification` → retrayant (« confirmez la réception ») |
+| `PATCH /api/v1/transactions/:id/confirm-reception` | `notification` → détenteur |
+| `POST /api/v1/exchange/offers/:offerId/buy` | `notification` → vendeur, acheteur, détenteur de A, détenteur de B (une fois chacun) |
+| `POST /api/v1/conventions` | `notification` → parties à signer |
+| `PATCH /api/v1/conventions/:id/sign` (dernière signature) | `notification` → toutes les parties |
+| `PATCH /api/v1/conventions/:id/refuse` / `cancel` | `notification` → autres parties |
+| `POST /api/v1/conventions/:id/echeances/:echeanceId/execute` | `notification` → créancier (+ détenteur) |
 
 ## Historique (REST)
 
