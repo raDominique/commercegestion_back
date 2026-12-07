@@ -41,6 +41,7 @@ import {
   OperationMailParams,
 } from '../../shared/mail/mail.service';
 import { ProductService } from '../products/products.service';
+import { roundToDecimales } from '../products/product-precision';
 import { StockService } from '../stock/stock.service';
 import { MovementType } from '../stock/stock-movement.schema';
 import { CreateMovementDto } from '../stock/dto/create-movement.dto';
@@ -213,10 +214,24 @@ export class TransactionsService {
    * Le dépôt transfère un produit d'un utilisateur vers un autre
    * Le déposant perd l'actif, le recevant gagne l'actif, et un passif est créé pour le recevant envers le déposant
    * NOTE: Les mouvements d'actifs/passifs sont appliqués uniquement lors de l'approbation
+   *
+   * @param deposantId utilisateur connecté : il ne peut déposer que ses
+   *   propres actifs (ayant_droit).
    */
   async createDeposit(
     createDepositDto: CreateDepositDto,
+    deposantId: string,
   ): Promise<PaginationResult<TransactionDocument>> {
+    if (createDepositDto.ayant_droit !== deposantId) {
+      throw new ForbiddenException(
+        'Dépôt impossible : vous ne pouvez déposer que vos propres actifs (ayant_droit = utilisateur connecté).',
+      );
+    }
+    await this.productService.assertQuantityPrecision(
+      createDepositDto.productId,
+      createDepositDto.quantite,
+    );
+
     const transactionNumber = this.generateTransactionNumber();
 
     const transaction = new this.transactionModel({
@@ -309,6 +324,10 @@ export class TransactionsService {
     // 1. Un dépôt approuvé doit exister vers le même membre (detentaire)
     // 2. Seuls les éléments déposés (produit & quantité) peuvent être retirés
     // 3. La quantité à retirer doit être disponible dans les actifs du retrayant
+    await this.productService.assertQuantityPrecision(
+      createReturnDto.productId,
+      createReturnDto.quantite,
+    );
     await this.assertWithdrawalEligibility(createReturnDto, retrayantId);
 
     // Réservation PENDING pour le retrait:
@@ -668,6 +687,10 @@ export class TransactionsService {
     createInitDto: CreateInitializationDto,
     userId: string,
   ): Promise<PaginationResult<TransactionDocument>> {
+    await this.productService.assertQuantityPrecision(
+      createInitDto.productId,
+      createInitDto.quantite,
+    );
     const transactionNumber = this.generateTransactionNumber();
 
     const transaction = new this.transactionModel({
@@ -723,15 +746,23 @@ export class TransactionsService {
     createVenteDto: CreateVenteDto,
     acheteurId: string,
   ): Promise<PaginationResult<TransactionDocument>> {
+    await this.productService.assertQuantityPrecision(
+      createVenteDto.productId,
+      createVenteDto.quantite,
+    );
     const transactionNumber = this.generateTransactionNumber();
 
     const contrepartieId = createVenteDto.contrepartieId
       ? new Types.ObjectId(createVenteDto.contrepartieId)
       : null;
+    // La contrepartie est arrondie à la précision de son propre produit.
     const quantiteContrepartie = contrepartieId
-      ? Math.round(
-          createVenteDto.quantite * createVenteDto.rapportEchange * 1e6,
-        ) / 1e6
+      ? roundToDecimales(
+          createVenteDto.quantite * createVenteDto.rapportEchange,
+          await this.productService.getDecimales(
+            createVenteDto.contrepartieId!,
+          ),
+        )
       : 0;
 
     const transaction = new this.transactionModel({
@@ -800,6 +831,10 @@ export class TransactionsService {
     dto: CreateVirementDroitDto,
     initiatorId: string,
   ): Promise<PaginationResult<TransactionDocument>> {
+    await this.productService.assertQuantityPrecision(
+      dto.productId,
+      dto.quantite,
+    );
     const transactionNumber = this.generateTransactionNumber();
 
     // X doit avoir assez de quantité disponible sur l'actif déposé chez Y au
@@ -863,9 +898,10 @@ export class TransactionsService {
 
   async createDepositBulk(
     dto: BulkCreateDepositDto,
+    deposantId: string,
   ): Promise<BulkResult<TransactionDocument>> {
     return runBulk(dto.items, async (item) =>
-      this.firstTransaction(await this.createDeposit(item)),
+      this.firstTransaction(await this.createDeposit(item, deposantId)),
     );
   }
 

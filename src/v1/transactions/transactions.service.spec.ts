@@ -4,6 +4,7 @@ import { BadRequestException } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { TransactionsService } from './transactions.service';
 import { TransactionStatus } from './transactions.schema';
+import { CreateDepositDto } from './dto/create-transaction.dto';
 
 describe('TransactionsService approval', () => {
   it('keeps a transaction pending when its accounting movements fail', async () => {
@@ -147,9 +148,10 @@ describe('TransactionsService bulk creation', () => {
       total: 1,
     });
 
-    const result = await service.createDepositBulk({
-      items: [item(1), item(2)],
-    });
+    const result = await service.createDepositBulk(
+      { items: [item(1), item(2)] as CreateDepositDto[] },
+      'user-id',
+    );
 
     expect(result.status).toBe('success');
     expect(result.total).toBe(2);

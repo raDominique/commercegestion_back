@@ -5,8 +5,11 @@ Ce document liste ce que le front doit adapter ou ajouter après ces changements
 1. contrôle d'accès à l'approbation et au rejet (`approuveurId` ignoré) ;
 2. annulation d'une transaction par son initiateur (statut `CANCELLED`) ;
 3. retrait en 3 étapes : confirmation de réception (statut `AWAITING_CONFIRMATION`) ;
-4. échange public : réservation, lieux de paiement, mes offres, retrait d'offre, tri ;
-5. nouveau module **conventions à terme**.
+4. échange public : réservation, lieux de paiement, mes offres, retrait d'offre, tri, publication à plusieurs lignes ;
+5. nouveau module **conventions à terme** ;
+6. dépôt réservé à l'ayant droit connecté ;
+7. nombre de décimales par produit ;
+8. suivi et annulation des commandes du panier.
 
 Pour le retrait intégral et l'auto-retrait, voir [integration-frontend-retrait.md](integration-frontend-retrait.md). Pour les opérations en masse, voir [integration-frontend-bulk.md](integration-frontend-bulk.md).
 
@@ -20,8 +23,9 @@ Pour le retrait intégral et l'auto-retrait, voir [integration-frontend-retrait.
 4. [Retrait en 3 étapes](#4-retrait-en-3-étapes)
 5. [Échange public](#5-échange-public)
 6. [Conventions à terme](#6-conventions-à-terme)
-7. [Erreurs possibles](#7-erreurs-possibles)
-8. [Récapitulatif des routes](#8-récapitulatif-des-routes)
+7. [Commandes du panier](#7-commandes-du-panier)
+8. [Erreurs possibles](#8-erreurs-possibles)
+9. [Récapitulatif des routes](#9-récapitulatif-des-routes)
 
 ---
 
@@ -69,6 +73,18 @@ La liste « à traiter » contient maintenant deux sortes de transactions :
 - mes retraits en `AWAITING_CONFIRMATION` (réception à confirmer).
 
 Distinguez-les par `status`.
+
+### 2.4 Dépôt : `ayant_droit` = utilisateur connecté
+
+`POST /transactions/deposit` (et `deposit/bulk`) renvoie **403** si `ayant_droit` n'est pas l'utilisateur connecté, comme le retrait. Le formulaire de dépôt doit envoyer l'identifiant de l'utilisateur connecté, sans permettre de le changer.
+
+### 2.5 Nombre de décimales par produit
+
+Chaque produit a un champ `decimales` (0 à 6). Il vaut 6 par défaut, et aussi pour les anciens produits.
+
+- **Création / modification d'un produit** : champ facultatif `decimales` (entier 0 à 6, aussi en multipart et en bulk). Sur un produit déjà validé, il ne peut qu'augmenter, sinon 400.
+- **Saisie des quantités** (dépôt, retrait, initialisation, vente, virement de droit, offre et achat d'échange, lignes de convention) : une quantité qui dépasse ces décimales est refusée en **400**. Exemple : « La quantité (1.234) dépasse la précision du produit "Riz" : 2 décimale(s) au plus ». Pour un produit à 0 décimale, le message demande un nombre entier. Côté front, réglez le `step` des champs numériques sur `10^-decimales` (1 pour 0 décimale, 0.01 pour 2).
+- **Montants calculés** : la contrepartie d'une vente et le prix d'un achat d'offre sont **arrondis au plus proche** selon les décimales du produit de contrepartie (et non plus toujours à 6 décimales).
 
 ---
 
@@ -146,6 +162,25 @@ Nouveaux paramètres : `vendeurId`, `sort` (`recent` par défaut, `taux_asc`, `t
 
 Vendeur uniquement (403 sinon). La quantité restante redevient disponible. 400 si l'offre est déjà retirée ou épuisée.
 
+### 5.4 bis Publier plusieurs lignes — `POST /exchange/publications`
+
+C'est le bouton « Ajouter une ligne » : chaque ligne devient une offre distincte, achetable séparément. Les lieux de paiement sont **communs** à toutes les lignes.
+
+```bash
+curl -X POST "$API/exchange/publications" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{
+  "lignes": [
+    { "productAId": "...", "quantiteA": 100, "detentaireAId": "...", "depotAId": "...", "productBId": "...", "tauxEchange": 3500 },
+    { "productAId": "...", "quantiteA": 50,  "detentaireAId": "...", "depotAId": "...", "productBId": "...", "tauxEchange": 4000 }
+  ],
+  "acceptedPaymentLocations": [ { "detenteurId": "...", "siteId": "..." } ]
+}'
+# → { "status": "success", "message": "2 offre(s) d’échange publiée(s)", "publicationId": "...", "data": [ {offre}, {offre} ], "total": 2 }
+```
+
+- 1 à 20 lignes, chacune avec les mêmes règles que `POST /exchange/offers` (réservation, précision, produit B ≠ A).
+- **Tout ou rien** : si une ligne est refusée, les lignes déjà publiées sont retirées et leurs quantités redeviennent disponibles. L'erreur 400 commence par le numéro de la ligne : `Ligne 2 : … Aucune offre n'a été publiée.`
+- Chaque offre porte `publicationId`. `GET /exchange/offers/mine?publicationId=...` liste les lignes d'une publication. `DELETE /exchange/publications/:publicationId` retire toutes les lignes encore actives (403 pour un non-vendeur, 404 pour une publication inconnue).
+
 ### 5.5 Acheter — `POST /exchange/offers/:offerId/buy`
 
 | Champ | Requis | Description |
@@ -154,7 +189,7 @@ Vendeur uniquement (403 sinon). La quantité restante redevient disponible. 400 
 | `detentaireBId` | non | **Nouveau.** Détenteur Y chez qui payer |
 | `depotBId` | non | **Nouveau.** Site de Y où payer |
 
-Le prix est `quantiteA × tauxEchange` de B, arrondi à 6 décimales. Sans lieu choisi, le backend prend le premier lieu accepté où X a assez de B **disponible**. Pour proposer un choix, croisez `acceptedPaymentLocations` / `acceptedDetenteurBIds` avec les actifs de l'acheteur (`GET /transactions/deposit-at-others/me`).
+Le prix est `quantiteA × tauxEchange` de B, arrondi au plus proche selon les **décimales du produit B** (voir §2.5). Un prix arrondi à 0 est refusé (400). `quantiteA` doit respecter les décimales du produit A. Sans lieu choisi, le backend prend le premier lieu accepté où X a assez de B **disponible**. Pour proposer un choix, croisez `acceptedPaymentLocations` / `acceptedDetenteurBIds` avec les actifs de l'acheteur (`GET /transactions/deposit-at-others/me`).
 
 Réponse :
 
@@ -232,22 +267,56 @@ Le backend vérifie que le débiteur a, pour chaque produit, assez de **disponib
 
 ---
 
-## 7. Erreurs possibles
+## 7. Commandes du panier
+
+### 7.1 Checkout — `POST /cart/checkout`
+
+**Changement :** les articles dont la transaction VENTE n'a pas pu être créée (stock insuffisant, précision, etc.) **restent dans le panier**. Avant, ils étaient perdus. La commande ne contient que les articles placés, et son `total` ne porte que sur eux. Réponse en `partial_success` avec `errors: [{ productName, reason }]` et `data.itemsRestantsDansPanier`. Rechargez le panier après un checkout partiel.
+
+### 7.2 Statut des commandes — `GET /cart/orders`, `GET /cart/orders/:orderId`
+
+Le statut est **recalculé à chaque lecture** à partir des transactions VENTE de la commande :
+
+| Statut | Sens |
+|---|---|
+| `PENDING` | Au moins un vendeur n'a pas encore statué |
+| `APPROVED` | Toutes les transactions sont approuvées |
+| `PARTIALLY_APPROVED` | **Nouveau.** Certaines approuvées, les autres rejetées ou annulées |
+| `REJECTED` | Aucune approuvée, au moins une rejetée |
+| `CANCELLED` | Toutes annulées par l'acheteur |
+
+Chaque article des nouvelles commandes porte `transactionId` et `transactionStatus` : vous pouvez afficher l'état ligne par ligne. Ces deux champs sont absents des commandes antérieures.
+
+### 7.3 Annuler — `PATCH /cart/orders/:orderId/cancel`
+
+Corps `{ "motif": "..." }` facultatif. Annule les transactions encore `PENDING` de la commande. Les quantités réservées chez les vendeurs sont libérées et chaque vendeur est prévenu. Les transactions déjà approuvées ou rejetées ne changent pas. Réponse :
+
+- `success` : tout ce qui était en attente est annulé ;
+- `partial_success` : certaines annulations ont échoué, car le vendeur a statué entre-temps. Le détail est dans `errors: [{ transactionId, reason }]` ;
+- `error` : aucune n'a pu être annulée.
+
+400 si plus rien n'est annulable, 404 pour la commande d'un autre membre. `cancelledAt` est renseigné dès qu'une transaction est annulée.
+
+---
+
+## 8. Erreurs possibles
 
 | Code | Cas |
 |---|---|
-| 400 | Statut incompatible (déjà traitée, déjà signée, convention non active, échéance pas encore échue), stock ou solde disponible insuffisant, lieu de paiement non accepté, quantité de l'offre déjà prise, identifiant invalide |
-| 403 | Approbation/rejet par un non-destinataire ; annulation ou confirmation par un non-initiateur ; retrait d'une offre par un non-vendeur ; signature/refus par une non-partie ; exécution par un non-débiteur |
+| 400 | Statut incompatible (déjà traitée, déjà signée, convention non active, échéance pas encore échue), stock ou solde disponible insuffisant, lieu de paiement non accepté, quantité de l'offre déjà prise, quantité trop précise pour le produit, ligne de publication refusée, commande sans transaction annulable, identifiant invalide |
+| 403 | Dépôt pour un autre ayant droit ; approbation/rejet par un non-destinataire ; annulation ou confirmation par un non-initiateur ; retrait d'une offre ou d'une publication par un non-vendeur ; signature/refus par une non-partie ; exécution par un non-débiteur |
 | 404 | Transaction, offre, convention, échéance, membre ou produit introuvable |
 
 Le message d'erreur (`message`) est en français et peut être affiché tel quel.
 
 ---
 
-## 8. Récapitulatif des routes
+## 9. Récapitulatif des routes
 
 | Méthode | Route | Nouveau / modifié |
 |---|---|---|
+| POST | `/transactions/deposit`, `/transactions/deposit/bulk` | modifié (403 si `ayant_droit` ≠ moi, précision) |
+| POST/PATCH | `/products`, `/products/update/:id`, bulk | modifié (champ `decimales`) |
 | PATCH | `/transactions/:id/approve` | modifié (403, `AWAITING_CONFIRMATION`) |
 | PATCH | `/transactions/:id/reject` | modifié (403) |
 | PATCH | `/transactions/approve/bulk`, `/transactions/reject/bulk` | modifié (403 par ligne) |
@@ -256,10 +325,15 @@ Le message d'erreur (`message`) est en français et peut être affiché tel quel
 | GET | `/transactions/pending/list` | modifié (réceptions à confirmer) |
 | POST | `/exchange/offers` | modifié (réservation, lieux de paiement) |
 | GET | `/exchange/offers` | modifié (`vendeurId`, `sort`) |
-| GET | `/exchange/offers/mine` | nouveau |
+| GET | `/exchange/offers/mine` | nouveau (filtre `publicationId`) |
+| POST | `/exchange/publications` | nouveau |
+| DELETE | `/exchange/publications/:publicationId` | nouveau |
 | DELETE | `/exchange/offers/:offerId` | nouveau |
 | POST | `/exchange/offers/:offerId/buy` | modifié (lieu de paiement, transaction ECHANGE) |
 | POST | `/conventions` | nouveau |
 | GET | `/conventions/mine`, `/conventions/to-sign`, `/conventions/:id` | nouveau |
 | PATCH | `/conventions/:id/sign`, `/refuse`, `/cancel` | nouveau |
 | POST | `/conventions/:id/echeances/:echeanceId/execute` | nouveau |
+| POST | `/cart/checkout` | modifié (articles en échec gardés dans le panier) |
+| GET | `/cart/orders`, `/cart/orders/:orderId` | modifié (statut recalculé, `PARTIALLY_APPROVED`, statut par article) |
+| PATCH | `/cart/orders/:orderId/cancel` | nouveau |

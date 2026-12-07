@@ -41,6 +41,13 @@ export class Product extends Document {
   @Prop({ default: false })
   productValidation: boolean;
 
+  /**
+   * Nombre de décimales autorisées pour les quantités (0 à 6).
+   * Absent sur les anciens produits : 6 (voir decimalesOf).
+   */
+  @Prop({ type: Number, min: 0, max: 6, default: 6 })
+  decimales: number;
+
   @Prop() productVolume: string;
   @Prop() productHauteur: string;
   @Prop() productLargeur: string;

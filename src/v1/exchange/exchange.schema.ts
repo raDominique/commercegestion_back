@@ -74,6 +74,14 @@ export class ExchangeOffer {
   /** Retrait de l'offre par le vendeur. */
   @Prop({ type: Date, default: null })
   cancelledAt: Date | null;
+
+  /**
+   * Publication à plusieurs lignes dont l'offre fait partie : toutes les
+   * lignes publiées ensemble partagent cet identifiant. Null pour une offre
+   * publiée seule.
+   */
+  @Prop({ type: Types.ObjectId, default: null, index: true })
+  publicationId: Types.ObjectId | null;
 }
 
 export const ExchangeOfferSchema = SchemaFactory.createForClass(ExchangeOffer);

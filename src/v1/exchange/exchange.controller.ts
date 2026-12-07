@@ -22,6 +22,7 @@ import type { AuthenticatedRequest } from '../auth/interfaces/authenticated-user
 import {
   BuyExchangeOfferDto,
   CreateExchangeOfferDto,
+  CreateExchangePublicationDto,
   MyExchangeOffersQueryDto,
   SearchExchangeOffersDto,
 } from './exchange.dto';
@@ -89,6 +90,55 @@ export class ExchangeController {
     @Body() dto: CreateExchangeOfferDto,
   ) {
     return this.exchangeService.createOffer(dto, req.user.userId);
+  }
+
+  @Post('publications')
+  @Auth()
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary: "Publier plusieurs offres d'échange en une fois",
+    description:
+      "Équivalent du bouton « Ajouter une ligne » : chaque ligne (produit vendu, quantité, détenteur W, dépôt, produit demandé, taux) devient une offre distincte, achetable séparément. Les lieux de paiement (`acceptedPaymentLocations`, `acceptedDetenteurBIds`) sont communs à toutes les lignes. Mêmes règles que `POST /exchange/offers` pour chaque ligne.\n\n**Tout ou rien** : si une ligne est refusée, les lignes déjà publiées sont retirées et leur réservation libérée ; l'erreur indique le numéro de la ligne.\n\nLa réponse contient `publicationId`, commun aux offres créées (filtre `GET /exchange/offers/mine?publicationId=`, retrait groupé `DELETE /exchange/publications/:publicationId`).",
+  })
+  @ApiBody({ type: CreateExchangePublicationDto })
+  @ApiResponse({ status: 201, description: 'Offres publiées' })
+  @ApiResponse({
+    status: 400,
+    description: 'Une ligne est refusée : aucune offre publiée',
+  })
+  @ApiResponse({ status: 401, description: 'Non authentifié' })
+  async createPublication(
+    @Req() req: AuthenticatedRequest,
+    @Body() dto: CreateExchangePublicationDto,
+  ) {
+    return this.exchangeService.createPublication(dto, req.user.userId);
+  }
+
+  @Delete('publications/:publicationId')
+  @Auth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Retirer toutes les offres d’une publication',
+    description:
+      'Retire les lignes encore actives de la publication et libère leurs quantités restantes. Les lignes épuisées ou déjà retirées ne changent pas.',
+  })
+  @ApiParam({ name: 'publicationId', description: 'ID de la publication' })
+  @ApiResponse({ status: 200, description: 'Offres retirées' })
+  @ApiResponse({
+    status: 400,
+    description: 'Toutes les lignes sont déjà retirées ou épuisées',
+  })
+  @ApiResponse({ status: 401, description: 'Non authentifié' })
+  @ApiResponse({ status: 403, description: "L'appelant n'est pas le vendeur" })
+  @ApiResponse({ status: 404, description: 'Publication introuvable' })
+  async cancelPublication(
+    @Req() req: AuthenticatedRequest,
+    @Param('publicationId') publicationId: string,
+  ) {
+    return this.exchangeService.cancelPublication(
+      publicationId,
+      req.user.userId,
+    );
   }
 
   @Get('offers')

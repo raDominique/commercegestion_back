@@ -70,6 +70,8 @@ function setup(
     offer?: OfferFields | null;
     taken?: OfferFields | null;
     siteOwned?: boolean;
+    publicationOffers?: { _id: Types.ObjectId }[];
+    decimalesB?: number;
   } = {},
 ) {
   const offer = options.offer === undefined ? makeOffer() : options.offer;
@@ -94,6 +96,12 @@ function setup(
         )
         .mockResolvedValue(offer),
       updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      find: jest.fn().mockReturnValue({
+        select: () => ({
+          exec: () => Promise.resolve(options.publicationOffers ?? []),
+        }),
+      }),
+      exists: jest.fn().mockResolvedValue(null),
     },
   );
   const siteModel = {
@@ -120,6 +128,8 @@ function setup(
   };
   const products = {
     findById: jest.fn().mockResolvedValue({ data: [{ productName: 'Riz' }] }),
+    assertQuantityPrecision: jest.fn().mockResolvedValue(undefined),
+    getDecimales: jest.fn().mockResolvedValue(options.decimalesB ?? 6),
   };
 
   const service = new ExchangeService(
@@ -129,7 +139,15 @@ function setup(
     transactions as unknown as TransactionsService,
     products as unknown as ProductService,
   );
-  return { service, offerModel, siteModel, actifs, transactions, saved };
+  return {
+    service,
+    offerModel,
+    siteModel,
+    actifs,
+    transactions,
+    products,
+    saved,
+  };
 }
 
 const createDto = (fields: Record<string, unknown> = {}) => ({
@@ -402,6 +420,128 @@ describe('ExchangeService — achat', () => {
     expect(offerModel.updateOne).toHaveBeenCalledWith(
       expect.objectContaining({ _id: offer._id, isActive: true }),
       { $set: { isActive: false } },
+    );
+  });
+});
+
+describe('ExchangeService — précision des produits', () => {
+  it('refuse une quantité trop précise à la publication, sans rien réserver', async () => {
+    const { service, actifs, products } = setup();
+    products.assertQuantityPrecision.mockRejectedValueOnce(
+      new BadRequestException('2 décimale(s) au plus'),
+    );
+
+    await expect(
+      service.createOffer(createDto({ quantiteA: 1.234 }), V),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(actifs.reserveActif).not.toHaveBeenCalled();
+  });
+
+  it('arrondit le paiement à la précision du produit demandé', async () => {
+    const offer = makeOffer({ tauxEchange: 2.5 });
+    const { service, transactions, products } = setup({
+      offer,
+      decimalesB: 0,
+    });
+
+    await service.buyOffer(offer._id.toString(), { quantiteA: 3 }, X);
+
+    expect(products.getDecimales).toHaveBeenCalledWith(prodB);
+    // 3 × 2,5 = 7,5 → 8 pour un produit sans décimale
+    expect(transactions.applyRightTransfer).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ productId: prodB, quantite: 8 }),
+    );
+  });
+
+  it('refuse un achat dont le paiement arrondi est nul', async () => {
+    const offer = makeOffer({ tauxEchange: 0.1 });
+    const { service, offerModel } = setup({ offer, decimalesB: 0 });
+
+    await expect(
+      service.buyOffer(offer._id.toString(), { quantiteA: 3 }, X),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(offerModel.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+});
+
+describe('ExchangeService — publication à plusieurs lignes', () => {
+  const publicationDto = () => ({
+    lignes: [
+      {
+        productAId: prodA,
+        quantiteA: 10,
+        detentaireAId: W,
+        depotAId: depotA,
+        productBId: prodB,
+        tauxEchange: 2,
+      },
+      {
+        productAId: prodA,
+        quantiteA: 5,
+        detentaireAId: V,
+        depotAId: depotA,
+        productBId: prodB,
+        tauxEchange: 3,
+      },
+    ],
+    acceptedPaymentLocations: [{ detenteurId: Y, siteId: siteY }],
+  });
+
+  it('publie chaque ligne comme une offre, avec un publicationId commun', async () => {
+    const { service, saved } = setup();
+
+    const result = await service.createPublication(publicationDto(), V);
+
+    expect(saved).toHaveLength(2);
+    expect(saved[0].publicationId).toBeInstanceOf(Types.ObjectId);
+    expect(String(saved[1].publicationId)).toBe(String(saved[0].publicationId));
+    expect(String(result.publicationId)).toBe(String(saved[0].publicationId));
+    expect(saved[1]).toMatchObject({ tauxEchange: 3, quantiteA: 5 });
+    expect(
+      (saved[1].acceptedDetenteurBIds as Types.ObjectId[]).map(String),
+    ).toEqual([Y]);
+    expect(result.total).toBe(2);
+  });
+
+  it('retire les lignes déjà publiées si une ligne échoue (tout ou rien)', async () => {
+    const { service, actifs, offerModel } = setup();
+    // Ligne 1 : W ≠ V, deux réservations ; ligne 2 : la réservation échoue.
+    actifs.reserveActif
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new NotFoundException('insuffisant'));
+
+    await expect(
+      service.createPublication(publicationDto(), V),
+    ).rejects.toThrow(/Ligne 2/);
+
+    expect(offerModel.findOneAndUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ isActive: true }),
+      { $set: expect.objectContaining({ isActive: false }) as unknown },
+      expect.anything(),
+    );
+    expect(actifs.releasePendingActif).toHaveBeenCalled();
+  });
+
+  it('retire toutes les lignes actives d’une publication', async () => {
+    const offer = makeOffer({ quantiteA: 4, isActive: false });
+    const { service, actifs } = setup({
+      taken: offer,
+      publicationOffers: [{ _id: offer._id }],
+    });
+
+    const result = await service.cancelPublication(id(), V);
+
+    expect(result.total).toBe(1);
+    expect(actifs.releasePendingActif).toHaveBeenCalledTimes(2);
+  });
+
+  it('répond 404 pour une publication inconnue', async () => {
+    const { service } = setup();
+
+    await expect(service.cancelPublication(id(), V)).rejects.toBeInstanceOf(
+      NotFoundException,
     );
   });
 });

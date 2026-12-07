@@ -44,6 +44,7 @@ function buildService(overrides: {
   users?: Record<string, jest.Mock>;
   mail?: Record<string, jest.Mock>;
   notifications?: Record<string, jest.Mock>;
+  product?: Record<string, jest.Mock>;
 }) {
   const actifs = {
     reserveActif: jest.fn().mockResolvedValue(undefined),
@@ -84,6 +85,9 @@ function buildService(overrides: {
   };
   const product = {
     findById: jest.fn().mockResolvedValue({ data: [{ productName: 'Riz' }] }),
+    assertQuantityPrecision: jest.fn().mockResolvedValue(undefined),
+    getDecimales: jest.fn().mockResolvedValue(6),
+    ...overrides.product,
   };
   const logger = { debug: jest.fn() };
 
@@ -100,7 +104,7 @@ function buildService(overrides: {
     {} as any,
     notifications as any,
   );
-  return { service, actifs, passifs, mail, notifications };
+  return { service, actifs, passifs, mail, notifications, product };
 }
 
 /** Laisse s'exécuter les notifications « fire-and-forget ». */
@@ -813,5 +817,61 @@ describe('Retrait en 3 étapes (chez un autre détenteur)', () => {
     await service.approveTransaction('x', {}, { userId: me, isAdmin: false });
 
     expect(tx.status).toBe(TransactionStatus.APPROVED);
+  });
+});
+
+describe('Dépôt : contrôle du déposant et de la précision', () => {
+  const depositDto = (ayantDroit: string) => ({
+    productId: id(),
+    siteOrigineId: id(),
+    siteDestinationId: id(),
+    quantite: 10,
+    detentaire: id(),
+    ayant_droit: ayantDroit,
+  });
+
+  it("refuse (403) un dépôt dont l'ayant_droit n'est pas l'utilisateur connecté", async () => {
+    const transactionModel = buildTransactionModel();
+    const { service, actifs } = buildService({ transactionModel });
+
+    await expect(
+      service.createDeposit(depositDto(id()) as any, id()),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(transactionModel.saved).toHaveLength(0);
+    expect(actifs.reserveActif).not.toHaveBeenCalled();
+  });
+
+  it('crée le dépôt quand le déposant est l’utilisateur connecté', async () => {
+    const me = id();
+    const transactionModel = buildTransactionModel();
+    const { service, product } = buildService({ transactionModel });
+    const dto = depositDto(me);
+
+    await service.createDeposit(dto as any, me);
+
+    expect(product.assertQuantityPrecision).toHaveBeenCalledWith(
+      dto.productId,
+      10,
+    );
+    expect(transactionModel.saved).toHaveLength(1);
+  });
+
+  it('refuse une quantité trop précise sans rien enregistrer', async () => {
+    const me = id();
+    const transactionModel = buildTransactionModel();
+    const { service, actifs } = buildService({
+      transactionModel,
+      product: {
+        assertQuantityPrecision: jest
+          .fn()
+          .mockRejectedValue(new BadRequestException('trop de décimales')),
+      },
+    });
+
+    await expect(
+      service.createDeposit(depositDto(me) as any, me),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(transactionModel.saved).toHaveLength(0);
+    expect(actifs.reserveActif).not.toHaveBeenCalled();
   });
 });

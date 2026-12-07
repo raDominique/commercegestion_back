@@ -1,7 +1,8 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional, PickType } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayMinSize,
   IsArray,
   IsIn,
   IsInt,
@@ -105,6 +106,40 @@ export class CreateExchangeOfferDto {
   @ValidateNested({ each: true })
   @Type(() => PaymentLocationDto)
   acceptedPaymentLocations?: PaymentLocationDto[];
+}
+
+/** Une ligne d'une publication : ce qui est vendu, où, et à quel taux. */
+export class ExchangePublicationLineDto extends PickType(
+  CreateExchangeOfferDto,
+  [
+    'productAId',
+    'quantiteA',
+    'detentaireAId',
+    'depotAId',
+    'productBId',
+    'tauxEchange',
+  ] as const,
+) {}
+
+/**
+ * Publication de plusieurs offres en une fois (« Ajouter une ligne »).
+ * Les lieux de paiement acceptés sont communs à toutes les lignes.
+ */
+export class CreateExchangePublicationDto extends PickType(
+  CreateExchangeOfferDto,
+  ['acceptedDetenteurBIds', 'acceptedPaymentLocations'] as const,
+) {
+  @ApiProperty({
+    description:
+      'Lignes de la publication (1 à 20). Chacune devient une offre distincte, achetable séparément. Si une ligne est refusée, aucune n’est publiée.',
+    type: [ExchangePublicationLineDto],
+  })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ExchangePublicationLineDto)
+  lignes!: ExchangePublicationLineDto[];
 }
 
 export class BuyExchangeOfferDto {
@@ -229,4 +264,12 @@ export class MyExchangeOffersQueryDto extends PaginationQueryDto {
   @IsOptional()
   @IsIn(MY_OFFER_STATUSES)
   statut?: MyOfferStatus;
+
+  @ApiPropertyOptional({
+    description: "Seulement les lignes d'une publication",
+    example: '69989c5cdff25ef7fe0a4901',
+  })
+  @IsOptional()
+  @IsMongoId()
+  publicationId?: string;
 }

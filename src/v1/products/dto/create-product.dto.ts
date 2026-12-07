@@ -1,5 +1,13 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsString, IsNotEmpty, IsOptional, IsEnum } from 'class-validator';
+import { Type } from 'class-transformer';
+import {
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Max,
+  Min,
+} from 'class-validator';
 
 export class CreateProductDto {
   @ApiProperty({
@@ -25,6 +33,20 @@ export class CreateProductDto {
   @IsString()
   @IsOptional()
   productDescription?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Nombre de décimales autorisées pour les quantités de ce produit (0 = unités entières). Défaut : 6.',
+    example: 2,
+    minimum: 0,
+    maximum: 6,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(6)
+  decimales?: number;
 
   @ApiProperty({
     description: 'ID MongoDB de la catégorie CPC correspondante',

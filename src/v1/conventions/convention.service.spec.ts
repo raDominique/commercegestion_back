@@ -131,6 +131,7 @@ function setup(
         },
       ],
     }),
+    assertQuantityPrecision: jest.fn().mockResolvedValue(undefined),
   };
   const actifs = {
     findOwnActifHeldByDetentaire: jest.fn().mockResolvedValue({ quantite: 99 }),
@@ -158,6 +159,7 @@ function setup(
     conventionModel,
     siteModel,
     users,
+    products,
     actifs,
     transactions,
     saved,
@@ -256,6 +258,21 @@ describe('ConventionService — création', () => {
     const dto = createDto();
     dto.echeances[0].dateEcheance = inDays(-5).toISOString();
     await expect(setup().service.create(dto, A)).rejects.toThrow(/passée/);
+  });
+
+  it('vérifie la précision de chaque ligne et refuse une quantité trop précise', async () => {
+    const { service, products, saved } = setup();
+    products.assertQuantityPrecision.mockRejectedValueOnce(
+      new BadRequestException('0 décimale(s) au plus'),
+    );
+
+    await expect(service.create(createDto(), A)).rejects.toThrow(/décimale/);
+    expect(products.assertQuantityPrecision).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(Number),
+      expect.stringContaining('la quantité'),
+    );
+    expect(saved).toHaveLength(0);
   });
 });
 

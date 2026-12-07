@@ -8,6 +8,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { QueryFilter, Model, SortOrder, Types } from 'mongoose';
 import { ActifsService } from '../actifs/actifs.service';
 import { ProductService } from '../products/products.service';
+import { MAX_DECIMALES, roundToDecimales } from '../products/product-precision';
 import { Site, SiteDocument } from '../sites/sites.schema';
 import { TransactionsService } from '../transactions/transactions.service';
 import { TransactionType } from '../transactions/transactions.schema';
@@ -15,6 +16,7 @@ import { ExchangeOffer, ExchangeOfferDocument } from './exchange.schema';
 import {
   BuyExchangeOfferDto,
   CreateExchangeOfferDto,
+  CreateExchangePublicationDto,
   ExchangeOfferSort,
   MyExchangeOffersQueryDto,
   PaymentLocationDto,
@@ -24,8 +26,9 @@ import {
 /** En dessous de ce reste, une offre est considérée épuisée. */
 const EXHAUSTED_EPSILON = 1e-9;
 
-/** Les quantités sont exprimées avec au plus 6 décimales (comme VENTE). */
-const roundQuantity = (value: number): number => Math.round(value * 1e6) / 1e6;
+/** Arrondi à la précision maximale de la plateforme (reste d'une offre). */
+const roundQuantity = (value: number): number =>
+  roundToDecimales(value, MAX_DECIMALES);
 
 const OFFER_POPULATE = [
   { path: 'vendeurId', select: 'userFirstname userName userNickName' },
@@ -70,12 +73,22 @@ export class ExchangeService {
 
   // ===================== PUBLICATION =====================
 
-  async createOffer(dto: CreateExchangeOfferDto, vendeurId: string) {
+  async createOffer(
+    dto: CreateExchangeOfferDto,
+    vendeurId: string,
+    publicationId: Types.ObjectId | null = null,
+  ) {
     if (dto.productAId === dto.productBId) {
       throw new BadRequestException(
         'Le produit demandé en contrepartie doit être différent du produit vendu',
       );
     }
+
+    await this.productService.assertQuantityPrecision(
+      dto.productAId,
+      dto.quantiteA,
+      'La quantité mise en vente',
+    );
 
     const locations = this.uniqueLocations(dto.acceptedPaymentLocations ?? []);
     await this.assertLocationsBelongToHolders(locations);
@@ -117,6 +130,7 @@ export class ExchangeService {
       })),
       isReserved: true,
       isActive: true,
+      publicationId,
     });
 
     let saved: ExchangeOfferDocument;
@@ -143,19 +157,99 @@ export class ExchangeService {
     };
   }
 
+  /**
+   * Publie plusieurs offres en une fois, avec des lieux de paiement communs.
+   * Tout ou rien : si une ligne est refusée (stock insuffisant, précision,
+   * produit identique...), les lignes déjà publiées sont retirées et leur
+   * réservation libérée.
+   */
+  async createPublication(
+    dto: CreateExchangePublicationDto,
+    vendeurId: string,
+  ) {
+    const publicationId = new Types.ObjectId();
+    const created: ExchangeOfferDocument[] = [];
+
+    for (const [index, ligne] of dto.lignes.entries()) {
+      try {
+        const result = await this.createOffer(
+          {
+            ...ligne,
+            acceptedDetenteurBIds: dto.acceptedDetenteurBIds,
+            acceptedPaymentLocations: dto.acceptedPaymentLocations,
+          },
+          vendeurId,
+          publicationId,
+        );
+        created.push(result.data[0]);
+      } catch (error) {
+        await this.rollbackPublication(created);
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new BadRequestException(
+          `Ligne ${index + 1} : ${reason}. Aucune offre n'a été publiée.`,
+        );
+      }
+    }
+
+    return {
+      status: 'success',
+      message: `${created.length} offre(s) d’échange publiée(s)`,
+      publicationId,
+      data: created,
+      total: created.length,
+    };
+  }
+
+  /** Retire toutes les lignes encore actives d'une publication. */
+  async cancelPublication(publicationId: string, vendeurId: string) {
+    this.assertObjectId(publicationId);
+    const filter = {
+      publicationId: new Types.ObjectId(publicationId),
+      vendeurId: new Types.ObjectId(vendeurId),
+    };
+
+    const offers = await this.offerModel
+      .find({ ...filter, isActive: true })
+      .select('_id')
+      .exec();
+    if (!offers.length) {
+      const exists = await this.offerModel.exists({
+        publicationId: filter.publicationId,
+      });
+      if (!exists) throw new NotFoundException('Publication introuvable');
+      const mine = await this.offerModel.exists(filter);
+      if (!mine) {
+        throw new ForbiddenException(
+          'Seul le vendeur peut retirer sa publication',
+        );
+      }
+      throw new BadRequestException(
+        'Toutes les offres de cette publication sont déjà retirées ou épuisées',
+      );
+    }
+
+    const withdrawn: ExchangeOfferDocument[] = [];
+    for (const { _id } of offers) {
+      const offer = await this.withdrawOffer({ ...filter, _id });
+      if (offer) withdrawn.push(offer);
+    }
+
+    return {
+      status: 'success',
+      message: `${withdrawn.length} offre(s) retirée(s), les quantités restantes sont de nouveau disponibles`,
+      data: withdrawn,
+      total: withdrawn.length,
+    };
+  }
+
   /** Le vendeur retire son offre ; le reste réservé est libéré. */
   async cancelOffer(offerId: string, vendeurId: string) {
     this.assertObjectId(offerId);
 
-    const cancelled = await this.offerModel.findOneAndUpdate(
-      {
-        _id: new Types.ObjectId(offerId),
-        vendeurId: new Types.ObjectId(vendeurId),
-        isActive: true,
-      },
-      { $set: { isActive: false, cancelledAt: new Date() } },
-      { new: true },
-    );
+    const cancelled = await this.withdrawOffer({
+      _id: new Types.ObjectId(offerId),
+      vendeurId: new Types.ObjectId(vendeurId),
+    });
 
     if (!cancelled) {
       const existing = await this.offerModel.findById(offerId);
@@ -164,13 +258,6 @@ export class ExchangeService {
         throw new ForbiddenException('Seul le vendeur peut retirer son offre');
       }
       throw new BadRequestException('Offre déjà retirée ou épuisée');
-    }
-
-    if (cancelled.isReserved && cancelled.quantiteA > EXHAUSTED_EPSILON) {
-      await this.releaseOfferQuantity(
-        this.offerActors(cancelled),
-        cancelled.quantiteA,
-      );
     }
 
     return {
@@ -242,6 +329,9 @@ export class ExchangeService {
     };
     if (query.statut === 'active') filter.isActive = true;
     if (query.statut === 'inactive') filter.isActive = false;
+    if (query.publicationId) {
+      filter.publicationId = new Types.ObjectId(query.publicationId);
+    }
 
     const [data, total] = await Promise.all([
       this.offerModel
@@ -296,7 +386,16 @@ export class ExchangeService {
         `Quantité demandée supérieure à la quantité disponible (${offer.quantiteA})`,
       );
     }
-    const qtyB = roundQuantity(qtyA * (offer.tauxEchange || 0));
+    await this.productService.assertQuantityPrecision(
+      offer.productAId.toString(),
+      qtyA,
+      'La quantité achetée',
+    );
+    // Le montant payé suit la précision du produit demandé (RG-EP-04).
+    const qtyB = roundToDecimales(
+      qtyA * (offer.tauxEchange || 0),
+      await this.productService.getDecimales(offer.productBId.toString()),
+    );
     if (qtyB <= 0) {
       throw new BadRequestException(
         'Quantité trop faible : la contrepartie arrondie est nulle',
@@ -663,6 +762,48 @@ export class ExchangeService {
   }
 
   /** Chaque site doit appartenir au détenteur avec lequel il est listé. */
+  /**
+   * Passe une offre active à inactive (de façon atomique : un achat
+   * simultané ne peut pas prendre ce qui est libéré), puis libère le reste
+   * réservé. Renvoie null si aucune offre active ne correspond au filtre.
+   */
+  private async withdrawOffer(
+    filter: QueryFilter<ExchangeOfferDocument>,
+  ): Promise<ExchangeOfferDocument | null> {
+    const withdrawn = await this.offerModel.findOneAndUpdate(
+      { ...filter, isActive: true },
+      { $set: { isActive: false, cancelledAt: new Date() } },
+      { new: true },
+    );
+    if (
+      withdrawn &&
+      withdrawn.isReserved &&
+      withdrawn.quantiteA > EXHAUSTED_EPSILON
+    ) {
+      await this.releaseOfferQuantity(
+        this.offerActors(withdrawn),
+        withdrawn.quantiteA,
+      );
+    }
+    return withdrawn;
+  }
+
+  /** Défait les lignes déjà publiées quand une ligne suivante échoue. */
+  private async rollbackPublication(
+    offers: ExchangeOfferDocument[],
+  ): Promise<void> {
+    for (const offer of offers) {
+      try {
+        await this.withdrawOffer({ _id: offer._id as Types.ObjectId });
+      } catch (error) {
+        console.error(
+          `[exchange] Retrait de compensation impossible pour l'offre ${String(offer._id)}:`,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+  }
+
   private async assertLocationsBelongToHolders(
     locations: PaymentLocationDto[],
   ): Promise<void> {

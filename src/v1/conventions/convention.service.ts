@@ -564,6 +564,11 @@ export class ConventionService {
           `${label} : le produit ${ligne.productId} n'est pas validé`,
         );
       }
+      await this.productService.assertQuantityPrecision(
+        ligne.productId,
+        ligne.quantite,
+        `${label} : la quantité`,
+      );
     }
   }
 

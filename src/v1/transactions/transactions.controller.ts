@@ -108,7 +108,7 @@ Champs requis:
 - productId: ID du produit
 - quantite: Quantité
 - detentaire: ID du membre qui gardera physiquement (destinataire)
-- ayant_droit: ID du membre propriétaire légal (initiateur)
+- ayant_droit: ID du membre propriétaire légal (initiateur). Doit être l'utilisateur connecté, sinon 403.
 - prixUnitaire: (optionnel) Prix unitaire
 - observations: (optionnel) Observations
 
@@ -146,8 +146,18 @@ Erreurs possibles:
   })
   @ApiResponse({ status: 401, description: 'Non authentifié' })
   @ApiBody({ type: CreateDepositDto })
-  async createDeposit(@Body() createDepositDto: CreateDepositDto) {
-    return this.transactionsService.createDeposit(createDepositDto);
+  @ApiResponse({
+    status: 403,
+    description: "ayant_droit différent de l'utilisateur connecté",
+  })
+  async createDeposit(
+    @Body() createDepositDto: CreateDepositDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.transactionsService.createDeposit(
+      createDepositDto,
+      req.user.userId,
+    );
   }
 
   /**
@@ -406,8 +416,11 @@ Flux:
   @ApiResponse(BULK_RESPONSE_400)
   @ApiResponse({ status: 401, description: 'Non authentifié' })
   @ApiBody({ type: BulkCreateDepositDto })
-  async createDepositBulk(@Body() dto: BulkCreateDepositDto) {
-    return this.transactionsService.createDepositBulk(dto);
+  async createDepositBulk(
+    @Body() dto: BulkCreateDepositDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.transactionsService.createDepositBulk(dto, req.user.userId);
   }
 
   @Post('return/bulk')
