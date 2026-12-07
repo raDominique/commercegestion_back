@@ -27,6 +27,7 @@ import { ShopAvailableModule } from './v1/shop-available/shop-available.module';
 import { TenderModule } from './v1/tenders/tender.module';
 import { CartModule } from './v1/cart/cart.module';
 import { ExchangeModule } from './v1/exchange/exchange.module';
+import { ConventionModule } from './v1/conventions/convention.module';
 import { MovementsModule } from './v2/movements/movements.module';
 
 @Module({
@@ -84,6 +85,7 @@ import { MovementsModule } from './v2/movements/movements.module';
           { path: 'shop', module: ShopAvailableModule },
           { path: 'tenders', module: TenderModule },
           { path: 'cart', module: CartModule },
+          { path: 'conventions', module: ConventionModule },
           { path: '', module: MailModule },
           { path: '', module: ExchangeModule },
         ],

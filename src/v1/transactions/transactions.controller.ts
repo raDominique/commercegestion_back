@@ -20,7 +20,10 @@ import {
   ApiParam,
   ApiBody,
 } from '@nestjs/swagger';
-import { TransactionsService } from './transactions.service';
+import {
+  TransactionsService,
+  type TransactionActor,
+} from './transactions.service';
 import {
   CreateDepositDto,
   CreateReturnDto,
@@ -29,6 +32,7 @@ import {
   CreateVirementDroitDto,
   ApproveTransactionDto,
   RejectTransactionDto,
+  CancelTransactionDto,
 } from './dto/create-transaction.dto';
 import {
   BulkCreateDepositDto,
@@ -48,6 +52,16 @@ import {
 import { Auth } from '../auth';
 import { TransactionStatus, TransactionType } from './transactions.schema';
 import { Request } from 'express';
+import type { AuthenticatedRequest } from '../auth/interfaces/authenticated-user.interface';
+import { UserAccess } from '../users/users.schema';
+
+/** L'appelant authentifié, tel que le service l'attend pour les contrôles d'accès. */
+function toActor(req: AuthenticatedRequest): TransactionActor {
+  return {
+    userId: req.user.userId,
+    isAdmin: req.user.userAccess === UserAccess.ADMIN,
+  };
+}
 
 @ApiTags('Transactions')
 @Controller()
@@ -94,7 +108,7 @@ Champs requis:
 - productId: ID du produit
 - quantite: Quantité
 - detentaire: ID du membre qui gardera physiquement (destinataire)
-- ayant_droit: ID du membre propriétaire légal (initiateur)
+- ayant_droit: ID du membre propriétaire légal (initiateur). Doit être l'utilisateur connecté, sinon 403.
 - prixUnitaire: (optionnel) Prix unitaire
 - observations: (optionnel) Observations
 
@@ -132,8 +146,18 @@ Erreurs possibles:
   })
   @ApiResponse({ status: 401, description: 'Non authentifié' })
   @ApiBody({ type: CreateDepositDto })
-  async createDeposit(@Body() createDepositDto: CreateDepositDto) {
-    return this.transactionsService.createDeposit(createDepositDto);
+  @ApiResponse({
+    status: 403,
+    description: "ayant_droit différent de l'utilisateur connecté",
+  })
+  async createDeposit(
+    @Body() createDepositDto: CreateDepositDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.transactionsService.createDeposit(
+      createDepositDto,
+      req.user.userId,
+    );
   }
 
   /**
@@ -392,8 +416,11 @@ Flux:
   @ApiResponse(BULK_RESPONSE_400)
   @ApiResponse({ status: 401, description: 'Non authentifié' })
   @ApiBody({ type: BulkCreateDepositDto })
-  async createDepositBulk(@Body() dto: BulkCreateDepositDto) {
-    return this.transactionsService.createDepositBulk(dto);
+  async createDepositBulk(
+    @Body() dto: BulkCreateDepositDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.transactionsService.createDepositBulk(dto, req.user.userId);
   }
 
   @Post('return/bulk')
@@ -491,7 +518,7 @@ Flux:
   @ApiOperation({
     summary: 'Approuver plusieurs transactions en une requête',
     description: bulkDescription(
-      "Body `{ ids: [...], observations? }`. L'approbateur est l'utilisateur authentifié (pas d'`approuveurId` dans le body)",
+      "Body `{ ids: [...], observations? }`. L'approbateur est l'utilisateur authentifié (pas d'`approuveurId` dans le body). Chaque transaction doit avoir l'appelant pour destinataire (sinon échec 403 sur la ligne), sauf pour un Admin",
       'PATCH /transactions/:id/approve',
     ),
   })
@@ -500,13 +527,10 @@ Flux:
   @ApiResponse({ status: 401, description: 'Non authentifié' })
   @ApiBody({ type: BulkApproveTransactionsDto })
   async approveTransactionsBulk(
-    @Req() req: Request & { user: { userId: string } },
+    @Req() req: AuthenticatedRequest,
     @Body() dto: BulkApproveTransactionsDto,
   ) {
-    return this.transactionsService.approveTransactionsBulk(
-      dto,
-      req.user.userId,
-    );
+    return this.transactionsService.approveTransactionsBulk(dto, toActor(req));
   }
 
   @Patch('reject/bulk')
@@ -514,7 +538,7 @@ Flux:
   @ApiOperation({
     summary: 'Rejeter plusieurs transactions en une requête',
     description: bulkDescription(
-      "Body `{ ids: [...], motifRejet }` (même motif pour toutes). Le rejeteur est l'utilisateur authentifié",
+      "Body `{ ids: [...], motifRejet }` (même motif pour toutes). Le rejeteur est l'utilisateur authentifié. Chaque transaction doit avoir l'appelant pour destinataire, sauf pour un Admin",
       'PATCH /transactions/:id/reject',
     ),
   })
@@ -523,13 +547,10 @@ Flux:
   @ApiResponse({ status: 401, description: 'Non authentifié' })
   @ApiBody({ type: BulkRejectTransactionsDto })
   async rejectTransactionsBulk(
-    @Req() req: Request & { user: { userId: string } },
+    @Req() req: AuthenticatedRequest,
     @Body() dto: BulkRejectTransactionsDto,
   ) {
-    return this.transactionsService.rejectTransactionsBulk(
-      dto,
-      req.user.userId,
-    );
+    return this.transactionsService.rejectTransactionsBulk(dto, toActor(req));
   }
 
   // ===================== RETRAIT INTÉGRAL PAR DÉTENTEUR =====================
@@ -586,8 +607,15 @@ Quantité retirable = disponible (quantite - quantiteEnAttente), plafonnée au s
     summary: 'Approuver une transaction',
     description: `Approuve une transaction en attente et applique automatiquement les mouvements de stock.
 
+Seul le destinataire de la transaction (\`recipientId\`) ou un Admin peut approuver : sinon 403.
+L'approbateur enregistré est toujours l'utilisateur connecté.
+
+Retrait chez un autre détenteur : la transaction passe en \`AWAITING_CONFIRMATION\` (la marchandise est en attente
+chez le retrayant), puis en \`APPROVED\` quand le retrayant confirme la réception
+(\`PATCH /transactions/:id/confirm-reception\`). Retrait sur son propre stock : directement \`APPROVED\`.
+
 Flux métier:
-1. Admin/Manager approuve la transaction (statut change à APPROVED)
+1. Le destinataire approuve la transaction (statut change à APPROVED)
 2. Confirmation des réservations:
    - Transaction DÉPÔT: confirmation de la mise en attente (quantiteEnAttente → stock réel)
 3. Mouvements d'actif/passif appliqués:
@@ -602,12 +630,13 @@ Flux métier:
 
 Champs:
 - id (path): ID unique de la transaction
-- approuveurId (body): ID de l'utilisateur qui approuve
+- approuveurId (body): obsolète, ignoré
 - observations: (optionnel) Observations additionnelles
 
 Erreurs possibles:
 - 400: Statut invalide pour approbation
 - 401: Non authentifié
+- 403: L'appelant n'est ni le destinataire ni un Admin
 - 404: Transaction non trouvée`,
   })
   @ApiParam({
@@ -637,12 +666,21 @@ Erreurs possibles:
     description: 'Statut invalide (ne peut approuver que PENDING)',
   })
   @ApiResponse({ status: 401, description: 'Non authentifié' })
+  @ApiResponse({
+    status: 403,
+    description: "L'appelant n'est ni le destinataire ni un Admin",
+  })
   @ApiBody({ type: ApproveTransactionDto })
   async approveTransaction(
+    @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
     @Body() approveDto: ApproveTransactionDto,
   ) {
-    return this.transactionsService.approveTransaction(id, approveDto);
+    return this.transactionsService.approveTransaction(
+      id,
+      approveDto,
+      toActor(req),
+    );
   }
 
   /**
@@ -655,8 +693,8 @@ Erreurs possibles:
     description: `Rejette une transaction PENDING et annule le processus.
 
 Flux métier:
-1. Admin/Manager rejette la transaction (statut change à REJECTED)
-2. Aucun mouvement n'est appliqué (stock inchangé)
+1. Le destinataire (ou un Admin) rejette la transaction (statut change à REJECTED)
+2. Aucun mouvement n'est appliqué ; les réservations (quantités en attente) sont libérées
 3. Email de notification envoyé à l'initiateur avec:
    - Motif du rejet (dans motifRejet)
    - Nom de l'approbateur/rejecteur
@@ -670,11 +708,12 @@ Utilisation:
 Champs:
 - id (path): ID unique de la transaction
 - motifRejet (body): Raison du rejet (affichée au demandeur)
-- approuveurId (body): ID de l'utilisateur qui rejette
+- approuveurId (body): obsolète, ignoré
 
 Erreurs possibles:
 - 400: Statut invalide pour rejet (ne peut rejeter que PENDING)
 - 401: Non authentifié
+- 403: L'appelant n'est ni le destinataire ni un Admin
 - 404: Transaction non trouvée`,
   })
   @ApiParam({
@@ -703,12 +742,89 @@ Erreurs possibles:
     description: 'Statut invalide (ne peut rejeter que PENDING)',
   })
   @ApiResponse({ status: 401, description: 'Non authentifié' })
+  @ApiResponse({
+    status: 403,
+    description: "L'appelant n'est ni le destinataire ni un Admin",
+  })
   @ApiBody({ type: RejectTransactionDto })
   async rejectTransaction(
+    @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
     @Body() rejectDto: RejectTransactionDto,
   ) {
-    return this.transactionsService.rejectTransaction(id, rejectDto);
+    return this.transactionsService.rejectTransaction(
+      id,
+      rejectDto,
+      toActor(req),
+    );
+  }
+
+  @Patch(':id/cancel')
+  @Auth()
+  @ApiOperation({
+    summary: 'Annuler sa propre transaction en attente',
+    description: `L'initiateur annule une transaction encore \`PENDING\` (avant toute décision du destinataire).
+
+- Statut : \`PENDING\` → \`CANCELLED\` (\`cancelledAt\`, \`motifAnnulation\` renseignés).
+- Aucun mouvement de stock ; les quantités réservées (dépôt, retrait, vente) sont libérées.
+- Le destinataire est prévenu (mail + notification temps réel).
+
+Erreurs : 400 si la transaction n'est plus en attente, 403 si l'appelant n'en est pas l'initiateur, 404 si elle n'existe pas.`,
+  })
+  @ApiParam({ name: 'id', description: 'ID de la transaction à annuler' })
+  @ApiBody({ type: CancelTransactionDto, required: false })
+  @ApiResponse({ status: 200, description: 'Transaction annulée' })
+  @ApiResponse({
+    status: 400,
+    description: "Transaction déjà traitée (n'est plus PENDING)",
+  })
+  @ApiResponse({ status: 401, description: 'Non authentifié' })
+  @ApiResponse({
+    status: 403,
+    description: "L'appelant n'est pas l'initiateur",
+  })
+  @ApiResponse({ status: 404, description: 'Transaction non trouvée' })
+  async cancelTransaction(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() dto: CancelTransactionDto,
+  ) {
+    return this.transactionsService.cancelTransaction(
+      id,
+      req.user.userId,
+      dto?.motif,
+    );
+  }
+
+  @Patch(':id/confirm-reception')
+  @Auth()
+  @ApiOperation({
+    summary: "Confirmer la réception d'un retrait",
+    description: `Troisième étape d'un retrait chez un autre détenteur : le retrayant (initiateur) confirme avoir reçu la marchandise.
+
+- Statut : \`AWAITING_CONFIRMATION\` → \`APPROVED\` (\`confirmedAt\`, \`confirmedBy\` renseignés).
+- La quantité en attente sur le site de destination devient du stock réel.
+- Le détenteur est prévenu.
+
+Erreurs : 400 si la transaction n'attend pas de confirmation, 403 si l'appelant n'est pas l'initiateur, 404 si elle n'existe pas.`,
+  })
+  @ApiParam({ name: 'id', description: 'ID de la transaction de retrait' })
+  @ApiResponse({ status: 200, description: 'Réception confirmée' })
+  @ApiResponse({
+    status: 400,
+    description: "La transaction n'attend pas de confirmation",
+  })
+  @ApiResponse({ status: 401, description: 'Non authentifié' })
+  @ApiResponse({
+    status: 403,
+    description: "L'appelant n'est pas l'initiateur du retrait",
+  })
+  @ApiResponse({ status: 404, description: 'Transaction non trouvée' })
+  async confirmReception(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+  ) {
+    return this.transactionsService.confirmReception(id, req.user.userId);
   }
 
   /**

@@ -5,6 +5,7 @@ import { Actif, ActifDocument } from './actifs.schema';
 import {
   Transaction,
   TransactionDocument,
+  TransactionStatus,
 } from '../transactions/transactions.schema';
 import { ProductService } from '../products/products.service';
 import {
@@ -721,7 +722,10 @@ export class ActifsService {
 
       if (missingIds.length > 0) {
         const txs = await this.transactionModel
-          .find({ _id: { $in: missingIds } })
+          // Seules les transactions encore en attente sont présentées comme
+          // des actifs en attente : une transaction rejetée ou annulée ne
+          // réserve plus rien.
+          .find({ _id: { $in: missingIds }, status: TransactionStatus.PENDING })
           .populate(
             'productId',
             'productName codeCPC productImage prixUnitaire',

@@ -6,6 +6,9 @@ import {
   IsArray,
   ValidateNested,
   ArrayMinSize,
+  IsInt,
+  Max,
+  Min,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
@@ -33,6 +36,18 @@ export class BulkProductItemDto {
   @IsString()
   @IsOptional()
   productDescription?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Nombre de décimales autorisées pour les quantités (0 à 6). Défaut : 6.',
+    example: 2,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(6)
+  decimales?: number;
 
   @ApiPropertyOptional({
     description: 'Libellé catégorie (déduit du CPC si omis)',

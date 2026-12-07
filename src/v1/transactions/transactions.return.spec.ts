@@ -1,6 +1,10 @@
 jest.mock('@faker-js/faker', () => ({ faker: {} }));
 
-import { BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Types } from 'mongoose';
 import { TransactionsService } from './transactions.service';
 import { TransactionStatus, TransactionType } from './transactions.schema';
@@ -40,6 +44,7 @@ function buildService(overrides: {
   users?: Record<string, jest.Mock>;
   mail?: Record<string, jest.Mock>;
   notifications?: Record<string, jest.Mock>;
+  product?: Record<string, jest.Mock>;
 }) {
   const actifs = {
     reserveActif: jest.fn().mockResolvedValue(undefined),
@@ -71,6 +76,7 @@ function buildService(overrides: {
     notificationTransactionCreated: jest.fn().mockResolvedValue(undefined),
     notificationTransactionApproved: jest.fn().mockResolvedValue(undefined),
     notificationTransactionRejected: jest.fn().mockResolvedValue(undefined),
+    notificationOperation: jest.fn().mockResolvedValue(undefined),
     ...overrides.mail,
   };
   const notifications = {
@@ -79,6 +85,9 @@ function buildService(overrides: {
   };
   const product = {
     findById: jest.fn().mockResolvedValue({ data: [{ productName: 'Riz' }] }),
+    assertQuantityPrecision: jest.fn().mockResolvedValue(undefined),
+    getDecimales: jest.fn().mockResolvedValue(6),
+    ...overrides.product,
   };
   const logger = { debug: jest.fn() };
 
@@ -95,7 +104,7 @@ function buildService(overrides: {
     {} as any,
     notifications as any,
   );
-  return { service, actifs, passifs, mail, notifications };
+  return { service, actifs, passifs, mail, notifications, product };
 }
 
 /** Laisse s'exécuter les notifications « fire-and-forget ». */
@@ -437,5 +446,432 @@ describe('Statut des transactions inchangé', () => {
     );
 
     expect(model.saved[0].status).toBe(TransactionStatus.PENDING);
+  });
+});
+
+/** Transaction PENDING en mémoire, avec un save() espion. */
+function pendingTx(fields: Record<string, unknown>) {
+  const tx: any = {
+    _id: new Types.ObjectId(),
+    status: TransactionStatus.PENDING,
+    transactionNumber: 'T-ACL',
+    productId: new Types.ObjectId(),
+    siteOrigineId: new Types.ObjectId(),
+    siteDestinationId: new Types.ObjectId(),
+    quantite: 10,
+    ...fields,
+  };
+  tx.save = jest.fn().mockImplementation(() => Promise.resolve(tx));
+  return tx;
+}
+
+describe("Contrôle d'accès à l'approbation et au rejet", () => {
+  const initiator = id();
+  const recipient = id();
+  const stranger = id();
+
+  const setup = () => {
+    const tx = pendingTx({
+      type: TransactionType.DEPOT,
+      initiatorId: new Types.ObjectId(initiator),
+      recipientId: new Types.ObjectId(recipient),
+    });
+    const model: any = { findById: jest.fn().mockResolvedValue(tx) };
+    const { service } = buildService({ transactionModel: model });
+    jest
+      .spyOn(service as any, 'ensureActifCoverage')
+      .mockResolvedValue(undefined);
+    const apply = jest
+      .spyOn(service as any, 'applyTransactionMovements')
+      .mockResolvedValue(undefined);
+    const release = jest
+      .spyOn(service as any, 'releaseReservations')
+      .mockResolvedValue(undefined);
+    return { service, tx, apply, release };
+  };
+
+  it("refuse l'approbation à un membre qui n'est pas le destinataire (403)", async () => {
+    const { service, tx, apply } = setup();
+
+    await expect(
+      service.approveTransaction('x', {}, { userId: stranger, isAdmin: false }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(apply).not.toHaveBeenCalled();
+    expect(tx.save).not.toHaveBeenCalled();
+  });
+
+  it("refuse aussi l'approbation à l'initiateur lui-même", async () => {
+    const { service } = setup();
+
+    await expect(
+      service.approveTransaction(
+        'x',
+        {},
+        { userId: initiator, isAdmin: false },
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it("enregistre l'appelant comme approbateur, quel que soit approuveurId", async () => {
+    const { service, tx } = setup();
+
+    await service.approveTransaction(
+      'x',
+      { approuveurId: stranger },
+      { userId: recipient, isAdmin: false },
+    );
+
+    expect(tx.status).toBe(TransactionStatus.APPROVED);
+    expect(tx.approuveurId.toString()).toBe(recipient);
+  });
+
+  it('autorise un Admin qui n’est pas le destinataire', async () => {
+    const { service, tx } = setup();
+
+    await service.approveTransaction(
+      'x',
+      {},
+      { userId: stranger, isAdmin: true },
+    );
+
+    expect(tx.status).toBe(TransactionStatus.APPROVED);
+    expect(tx.approuveurId.toString()).toBe(stranger);
+  });
+
+  it('refuse le rejet à un non-destinataire et libère les réservations sinon', async () => {
+    const { service, tx, release } = setup();
+
+    await expect(
+      service.rejectTransaction(
+        'x',
+        { motifRejet: 'non' },
+        { userId: stranger, isAdmin: false },
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(release).not.toHaveBeenCalled();
+
+    await service.rejectTransaction(
+      'x',
+      { motifRejet: 'non' },
+      { userId: recipient, isAdmin: false },
+    );
+    expect(tx.status).toBe(TransactionStatus.REJECTED);
+    expect(release).toHaveBeenCalledWith(tx);
+  });
+});
+
+describe("Annulation par l'initiateur", () => {
+  const initiator = id();
+  const recipient = id();
+  const txId = id();
+
+  it('annule une transaction PENDING, libère les réservations et prévient le destinataire', async () => {
+    const cancelled = pendingTx({
+      type: TransactionType.RETRAIT,
+      status: TransactionStatus.CANCELLED,
+      initiatorId: new Types.ObjectId(initiator),
+      recipientId: new Types.ObjectId(recipient),
+      detentaire: new Types.ObjectId(recipient),
+      ayant_droit: new Types.ObjectId(initiator),
+      motifAnnulation: 'erreur',
+    });
+    const model: any = {
+      findOneAndUpdate: jest.fn().mockResolvedValue(cancelled),
+    };
+    const { service, actifs, mail, notifications } = buildService({
+      transactionModel: model,
+    });
+
+    const result = await service.cancelTransaction(txId, initiator, ' erreur ');
+    await flush();
+
+    const [filter, update] = model.findOneAndUpdate.mock.calls[0];
+    expect(filter.status).toBe(TransactionStatus.PENDING);
+    expect(filter.initiatorId.toString()).toBe(initiator);
+    expect(update.$set.status).toBe(TransactionStatus.CANCELLED);
+    expect(update.$set.motifAnnulation).toBe('erreur');
+    expect(result.data[0]).toBe(cancelled);
+    // Retrait chez un tiers : deux lignes réservées à libérer
+    expect(actifs.releasePendingActif).toHaveBeenCalled();
+    expect(mail.notificationOperation).toHaveBeenCalledTimes(1);
+    expect(notifications.notifyUser).toHaveBeenCalledWith(
+      recipient,
+      expect.any(String),
+      expect.any(String),
+    );
+  });
+
+  it("refuse l'annulation à quelqu'un d'autre que l'initiateur (403)", async () => {
+    const model: any = {
+      findOneAndUpdate: jest.fn().mockResolvedValue(null),
+      findById: jest
+        .fn()
+        .mockResolvedValue(
+          pendingTx({ initiatorId: new Types.ObjectId(initiator) }),
+        ),
+    };
+    const { service, actifs } = buildService({ transactionModel: model });
+
+    await expect(
+      service.cancelTransaction(txId, recipient),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(actifs.releasePendingActif).not.toHaveBeenCalled();
+  });
+
+  it('refuse une transaction déjà traitée (400) ou inconnue (404)', async () => {
+    const decided = pendingTx({
+      initiatorId: new Types.ObjectId(initiator),
+      status: TransactionStatus.APPROVED,
+    });
+    const model: any = {
+      findOneAndUpdate: jest.fn().mockResolvedValue(null),
+      findById: jest
+        .fn()
+        .mockResolvedValueOnce(decided)
+        .mockResolvedValueOnce(null),
+    };
+    const { service } = buildService({ transactionModel: model });
+
+    await expect(
+      service.cancelTransaction(txId, initiator),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      service.cancelTransaction(txId, initiator),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+});
+
+describe('Retrait en 3 étapes (chez un autre détenteur)', () => {
+  const me = id();
+  const holder = id();
+  const siteA = id();
+  const siteB = id();
+  const productId = id();
+
+  const withdrawal = (fields: Record<string, unknown> = {}) =>
+    pendingTx({
+      type: TransactionType.RETRAIT,
+      initiatorId: new Types.ObjectId(me),
+      recipientId: new Types.ObjectId(holder),
+      detentaire: new Types.ObjectId(holder),
+      ayant_droit: new Types.ObjectId(me),
+      productId: new Types.ObjectId(productId),
+      siteOrigineId: new Types.ObjectId(siteA),
+      siteDestinationId: new Types.ObjectId(siteB),
+      quantite: 30,
+      prixUnitaire: 0,
+      destinationProvisioned: false,
+      ...fields,
+    });
+
+  it("l'approbation du détenteur met le retrait en attente de confirmation", async () => {
+    const tx = withdrawal();
+    const model: any = { findById: jest.fn().mockResolvedValue(tx) };
+    const { service, notifications } = buildService({
+      transactionModel: model,
+    });
+    jest
+      .spyOn(service as any, 'ensureActifCoverage')
+      .mockResolvedValue(undefined);
+    jest
+      .spyOn(service as any, 'applyTransactionMovements')
+      .mockResolvedValue(undefined);
+
+    const result = await service.approveTransaction(
+      'x',
+      {},
+      { userId: holder, isAdmin: false },
+    );
+    await flush();
+
+    expect(tx.status).toBe(TransactionStatus.AWAITING_CONFIRMATION);
+    expect(result.message).toMatch(/confirmation/);
+    // Le retrayant est invité à confirmer la réception
+    expect(notifications.notifyUser).toHaveBeenCalledWith(
+      me,
+      expect.any(String),
+      expect.any(String),
+    );
+  });
+
+  it('à destination, la marchandise arrive en attente (pas en stock réel)', async () => {
+    const { service, actifs } = buildService({});
+
+    await (service as any).applyReturnMovements(withdrawal());
+
+    expect(actifs.addOrIncreaseActifEnAttente).toHaveBeenCalledWith(
+      me,
+      siteB,
+      productId,
+      30,
+      0,
+      me,
+      me,
+    );
+    expect(actifs.addOrIncreaseActif).not.toHaveBeenCalled();
+    expect(actifs.confirmPendingActifAtDestination).not.toHaveBeenCalled();
+  });
+
+  it('un ancien retrait déjà provisionné à destination ne crédite rien de plus', async () => {
+    const { service, actifs } = buildService({});
+
+    await (service as any).applyReturnMovements(
+      withdrawal({ destinationProvisioned: undefined }),
+    );
+
+    expect(actifs.addOrIncreaseActifEnAttente).not.toHaveBeenCalled();
+    expect(actifs.addOrIncreaseActif).not.toHaveBeenCalled();
+    expect(actifs.confirmPendingActifAtDestination).not.toHaveBeenCalled();
+  });
+
+  it('le retrayant confirme la réception : APPROVED et stock réel à destination', async () => {
+    const awaiting = withdrawal({
+      status: TransactionStatus.AWAITING_CONFIRMATION,
+    });
+    const confirmed = { ...awaiting, status: TransactionStatus.APPROVED };
+    const model: any = {
+      findOne: jest.fn().mockResolvedValue(awaiting),
+      findOneAndUpdate: jest.fn().mockResolvedValue(confirmed),
+    };
+    const { service, actifs, notifications } = buildService({
+      transactionModel: model,
+    });
+
+    const result = await service.confirmReception(awaiting._id.toString(), me);
+    await flush();
+
+    expect(model.findOneAndUpdate.mock.calls[0][1].$set.status).toBe(
+      TransactionStatus.APPROVED,
+    );
+    expect(actifs.confirmPendingActifAtDestination).toHaveBeenCalledWith(
+      me,
+      siteB,
+      productId,
+      30,
+    );
+    expect(result.data[0]).toBe(confirmed);
+    // Le détenteur est prévenu
+    expect(notifications.notifyUser).toHaveBeenCalledWith(
+      holder,
+      expect.any(String),
+      expect.any(String),
+    );
+  });
+
+  it('revient en attente de confirmation si la mise en stock échoue', async () => {
+    const awaiting = withdrawal({
+      status: TransactionStatus.AWAITING_CONFIRMATION,
+    });
+    const model: any = {
+      findOne: jest.fn().mockResolvedValue(awaiting),
+      findOneAndUpdate: jest.fn().mockResolvedValue(awaiting),
+      updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+    };
+    const { service } = buildService({
+      transactionModel: model,
+      actifs: {
+        confirmPendingActifAtDestination: jest
+          .fn()
+          .mockRejectedValue(new Error('actif introuvable')),
+      },
+    });
+
+    await expect(
+      service.confirmReception(awaiting._id.toString(), me),
+    ).rejects.toThrow('actif introuvable');
+    expect(model.updateOne.mock.calls[0][1].$set.status).toBe(
+      TransactionStatus.AWAITING_CONFIRMATION,
+    );
+  });
+
+  it('refuse la confirmation au détenteur (403)', async () => {
+    const awaiting = withdrawal({
+      status: TransactionStatus.AWAITING_CONFIRMATION,
+    });
+    const model: any = {
+      findOne: jest.fn().mockResolvedValue(null),
+      findById: jest.fn().mockResolvedValue(awaiting),
+    };
+    const { service, actifs } = buildService({ transactionModel: model });
+
+    await expect(
+      service.confirmReception(awaiting._id.toString(), holder),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(actifs.confirmPendingActifAtDestination).not.toHaveBeenCalled();
+  });
+
+  it('un retrait de son propre stock reste en 2 étapes (APPROVED directement)', async () => {
+    const tx = withdrawal({
+      recipientId: new Types.ObjectId(me),
+      detentaire: new Types.ObjectId(me),
+    });
+    const model: any = { findById: jest.fn().mockResolvedValue(tx) };
+    const { service } = buildService({ transactionModel: model });
+    jest
+      .spyOn(service as any, 'ensureActifCoverage')
+      .mockResolvedValue(undefined);
+    jest
+      .spyOn(service as any, 'applyTransactionMovements')
+      .mockResolvedValue(undefined);
+
+    await service.approveTransaction('x', {}, { userId: me, isAdmin: false });
+
+    expect(tx.status).toBe(TransactionStatus.APPROVED);
+  });
+});
+
+describe('Dépôt : contrôle du déposant et de la précision', () => {
+  const depositDto = (ayantDroit: string) => ({
+    productId: id(),
+    siteOrigineId: id(),
+    siteDestinationId: id(),
+    quantite: 10,
+    detentaire: id(),
+    ayant_droit: ayantDroit,
+  });
+
+  it("refuse (403) un dépôt dont l'ayant_droit n'est pas l'utilisateur connecté", async () => {
+    const transactionModel = buildTransactionModel();
+    const { service, actifs } = buildService({ transactionModel });
+
+    await expect(
+      service.createDeposit(depositDto(id()) as any, id()),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(transactionModel.saved).toHaveLength(0);
+    expect(actifs.reserveActif).not.toHaveBeenCalled();
+  });
+
+  it('crée le dépôt quand le déposant est l’utilisateur connecté', async () => {
+    const me = id();
+    const transactionModel = buildTransactionModel();
+    const { service, product } = buildService({ transactionModel });
+    const dto = depositDto(me);
+
+    await service.createDeposit(dto as any, me);
+
+    expect(product.assertQuantityPrecision).toHaveBeenCalledWith(
+      dto.productId,
+      10,
+    );
+    expect(transactionModel.saved).toHaveLength(1);
+  });
+
+  it('refuse une quantité trop précise sans rien enregistrer', async () => {
+    const me = id();
+    const transactionModel = buildTransactionModel();
+    const { service, actifs } = buildService({
+      transactionModel,
+      product: {
+        assertQuantityPrecision: jest
+          .fn()
+          .mockRejectedValue(new BadRequestException('trop de décimales')),
+      },
+    });
+
+    await expect(
+      service.createDeposit(depositDto(me) as any, me),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(transactionModel.saved).toHaveLength(0);
+    expect(actifs.reserveActif).not.toHaveBeenCalled();
   });
 });

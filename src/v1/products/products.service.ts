@@ -26,6 +26,7 @@ import { BulkFakeProductDto } from './dto/bulk-fake-product.dto';
 import { BulkResult, runBulk } from '../../shared/bulk';
 import { BulkCreateProductMultipartDto } from './dto/bulk-create-product-multipart.dto';
 import { BULK_IMAGE_FIELD } from './bulk-images.multer';
+import { decimalesOf, hasValidPrecision } from './product-precision';
 import { faker } from '@faker-js/faker';
 import { Readable } from 'node:stream';
 import * as path from 'node:path';
@@ -251,6 +252,7 @@ export class ProductService {
           codeCPC: item.codeCPC,
           productName: item.productName,
           productDescription: item.productDescription,
+          decimales: item.decimales,
           categoryId: cpc._id,
           productCategory: item.productCategory || cpc.nom,
           productImage: imagePath,
@@ -319,6 +321,7 @@ export class ProductService {
         codeCPC: item.codeCPC,
         productName: item.productName,
         productDescription: item.productDescription,
+        decimales: item.decimales,
         categoryId: cpc._id.toString(),
         productCategory: item.productCategory || cpc.nom,
         productVolume: item.productVolume,
@@ -416,6 +419,18 @@ export class ProductService {
 
     if (dto.codeCPC) {
       product.codeCPC = dto.codeCPC;
+    }
+
+    // Réduire la précision d'un produit validé rendrait invalides des soldes
+    // et des offres déjà saisis avec plus de décimales.
+    if (
+      dto.decimales !== undefined &&
+      product.productValidation &&
+      dto.decimales < decimalesOf(product)
+    ) {
+      throw new BadRequestException(
+        `Impossible de réduire le nombre de décimales d'un produit validé (actuel : ${decimalesOf(product)}).`,
+      );
     }
 
     // 4. Mise à jour des données
@@ -821,6 +836,47 @@ export class ProductService {
    */
   async setStockStatus(productId: string, status: boolean): Promise<void> {
     await this.productModel.findByIdAndUpdate(productId, { isStocker: status });
+  }
+
+  /** Nombre de décimales autorisées pour les quantités d'un produit. */
+  async getDecimales(productId: string): Promise<number> {
+    const product = await this.findPrecisionInfo(productId);
+    return decimalesOf(product);
+  }
+
+  /**
+   * Vérifie qu'une quantité saisie respecte le nombre de décimales du
+   * produit. Lève 400 sinon, et 404 si le produit n'existe pas.
+   */
+  async assertQuantityPrecision(
+    productId: string,
+    quantite: number,
+    label = 'La quantité',
+  ): Promise<void> {
+    const product = await this.findPrecisionInfo(productId);
+    const decimales = decimalesOf(product);
+    if (!hasValidPrecision(quantite, decimales)) {
+      throw new BadRequestException(
+        decimales === 0
+          ? `${label} (${quantite}) doit être un nombre entier pour le produit "${product.productName}".`
+          : `${label} (${quantite}) dépasse la précision du produit "${product.productName}" : ${decimales} décimale(s) au plus.`,
+      );
+    }
+  }
+
+  private async findPrecisionInfo(
+    productId: string,
+  ): Promise<{ productName: string; decimales?: number }> {
+    if (!Types.ObjectId.isValid(productId)) {
+      throw new BadRequestException('ID de produit invalide.');
+    }
+    const product = await this.productModel
+      .findById(productId)
+      .select('productName decimales')
+      .lean<{ productName: string; decimales?: number }>()
+      .exec();
+    if (!product) throw new NotFoundException('Produit introuvable');
+    return product;
   }
 
   /**

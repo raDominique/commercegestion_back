@@ -190,7 +190,8 @@ flowchart LR
 | `shop-available` | Mise en vente d'actifs. | `shop-available.controller.ts`, `shop-available.schema.ts` |
 | `tenders` | Appels d'offres et soumissions (bids). | `tender.controller.ts`, `tender.schema.ts` |
 | `cart` | Panier, commandes, checkout. | `cart.controller.ts`, `cart.schema.ts` |
-| `exchange` | Offres d'échange d'actifs. | `exchange.controller.ts`, `exchange.schema.ts` |
+| `exchange` | Offres d'échange public (réservation, achat, retrait d'offre). | `exchange.controller.ts`, `exchange.service.ts`, `exchange.schema.ts` |
+| `conventions` | Conventions à terme : signatures, échéances exécutées par le débiteur. | `convention.controller.ts`, `convention.service.ts`, `convention.schema.ts` |
 | `audit` | Journal d'audit. | `audit.controller.ts`, `audit-log.schema.ts` |
 
 ### 4.3 Modules V2 (`src/v2/`)
@@ -289,6 +290,8 @@ flowchart LR
 | GET | `/api/v1/products/select-all-produits` | — | Produits validés (sélecteur). |
 | GET | `/api/v1/products/export` | Auth | Export (excel/pdf). |
 
+> **Décimales** : chaque produit porte `decimales` (0 à 6, défaut 6), le nombre de décimales autorisées pour ses quantités. Il se renseigne à la création (multipart ou bulk) et à la mise à jour. Sur un produit **validé**, il ne peut qu'augmenter (400 sinon). Les quantités saisies dans les transactions, les offres d'échange et les conventions sont contrôlées contre lui (voir §9.8).
+
 ### 5.6 CPC (`/api/v1/cpc`)
 
 | Méthode | Route | Guard | Description |
@@ -347,20 +350,24 @@ flowchart LR
 
 | Méthode | Route | Guard | Description |
 |---------|-------|-------|-------------|
-| POST | `/api/v1/transactions/deposit` | Auth | Crée un DÉPÔT **PENDING** (201). |
+| POST | `/api/v1/transactions/deposit` | Auth | Crée un DÉPÔT **PENDING** (201). `ayant_droit` doit être l'utilisateur connecté (403 sinon), comme pour le retrait. |
 | POST | `/api/v1/transactions/return` | Auth | Crée un RETRAIT **PENDING** (201). |
 | POST | `/api/v1/transactions/initialization` | Auth | Initialisation de stock (créée directement APPROVED). |
 | POST | `/api/v1/transactions/virement-droit` | Auth | Virement de droit X→Z (exécuté immédiatement). |
 | POST | `/api/v1/transactions/vente` | Auth | Crée une VENTE / échange PENDING. |
-| PATCH | `/api/v1/transactions/:id/approve` | Auth | Approuve et applique les mouvements. |
-| PATCH | `/api/v1/transactions/:id/reject` | Auth | Rejette et libère les réservations. |
+| PATCH | `/api/v1/transactions/:id/approve` | Auth | Approuve et applique les mouvements. Réservé au **destinataire** ou à un Admin (403 sinon). Un retrait chez un autre détenteur passe en `AWAITING_CONFIRMATION`. |
+| PATCH | `/api/v1/transactions/:id/reject` | Auth | Rejette et libère les réservations. Réservé au destinataire ou à un Admin. |
+| PATCH | `/api/v1/transactions/:id/cancel` | Auth | L'**initiateur** annule une transaction `PENDING` (`CANCELLED`), corps `{ motif? }`. Réservations libérées, destinataire prévenu. |
+| PATCH | `/api/v1/transactions/:id/confirm-reception` | Auth | Le retrayant confirme la réception d'un retrait (`AWAITING_CONFIRMATION` → `APPROVED`). |
 | GET | `/api/v1/transactions/deposit-at-others/me` | Auth | Mes actifs disponibles : mon propre stock et mes dépôts détenus par d'autres (champ `chezAutreMembre`). `onlyAtOthers=true` : dépôts chez d'autres uniquement. |
 | GET | `/api/v1/transactions/deposit-at-others-with-virement` | Auth | Dépôts chez d'autres, virements inclus. |
 | GET | `/api/v1/transactions/:id` | Auth | Détail d'une transaction. |
-| GET | `/api/v1/transactions/pending/list` | Auth | Transactions à approuver. |
+| GET | `/api/v1/transactions/pending/list` | Auth | Transactions où je dois agir : à approuver (destinataire, `PENDING`) et réceptions à confirmer (initiateur, `AWAITING_CONFIRMATION`). |
 | GET | `/api/v1/transactions/user/:userId` | Auth | Historique d'un utilisateur. |
 | GET | `/api/v1/transactions/user/:userId/export` | Auth | Export de l'historique (csv/excel/pdf). |
 | GET | `/api/v1/transactions/export/all` | Auth | Export de toutes les transactions. |
+
+> `approuveurId` n'est plus lu dans le corps de `approve` / `reject` : l'approbateur est toujours l'utilisateur connecté (champ accepté mais ignoré, pour ne pas casser les anciens clients).
 
 ### 5.11 Ledger (`/api/v1/ledger`)
 
@@ -423,17 +430,26 @@ flowchart LR
 | PATCH | `/api/v1/cart/item/:shopItemId` | Auth | Modifier la quantité. |
 | DELETE | `/api/v1/cart/item/:shopItemId` | Auth | Retirer un article. |
 | DELETE | `/api/v1/cart` | Auth | Vider le panier. |
-| POST | `/api/v1/cart/checkout` | Auth | Valider le panier → transactions VENTE + commande. |
-| GET | `/api/v1/cart/orders` | Auth | Historique des commandes (paginé). |
-| GET | `/api/v1/cart/orders/:orderId` | Auth | Détail d'une commande. |
+| POST | `/api/v1/cart/checkout` | Auth | Valider le panier → transactions VENTE + commande. Les articles en échec **restent dans le panier** (`errors`, `partial_success`). |
+| GET | `/api/v1/cart/orders` | Auth | Historique des commandes (paginé), statut recalculé. |
+| GET | `/api/v1/cart/orders/:orderId` | Auth | Détail d'une commande, statut recalculé. |
+| PATCH | `/api/v1/cart/orders/:orderId/cancel` | Auth | Annule les transactions encore `PENDING` de la commande (corps `{ motif? }`). Les autres ne changent pas. |
+
+Suivi : à chaque lecture, le statut de la commande et le `transactionStatus` de chaque article sont relus depuis les transactions VENTE (une requête pour toute la page) et enregistrés s'ils ont changé. Règle : `PENDING` si au moins une transaction attend, `APPROVED` si toutes sont approuvées, `PARTIALLY_APPROVED` si certaines le sont, `CANCELLED` si toutes sont annulées, `REJECTED` sinon (`src/v1/cart/order-status.ts`).
 
 ### 5.16 Exchange (`/api/v1/exchange`)
 
 | Méthode | Route | Guard | Description |
 |---------|-------|-------|-------------|
-| POST | `/api/v1/exchange/offers` | Auth | Créer une offre d'échange (201). |
-| GET | `/api/v1/exchange/offers` | Auth | Rechercher les offres actives (paginé, filtres). |
-| POST | `/api/v1/exchange/offers/:offerId/buy` | Auth | Acheter via une offre (auto-matching). |
+| POST | `/api/v1/exchange/offers` | Auth | Publier une offre (201). La quantité de A est **réservée** (`quantiteEnAttente`) sur la ligne du vendeur et sur la ligne miroir du détenteur W. Lieux de paiement : `acceptedPaymentLocations` (détenteur + site) et/ou `acceptedDetenteurBIds`. |
+| GET | `/api/v1/exchange/offers` | Auth | Offres actives. Filtres : `productAId`, `productBId`, `detentaireAId`, `acceptedDetenteurBId`, `vendeurId`, `minTaux`, `maxTaux` ; `sort=recent|taux_asc|taux_desc` ; `page`, `limit` (≤ 100). |
+| POST | `/api/v1/exchange/publications` | Auth | Publier **plusieurs lignes** en une fois (`lignes[]` + lieux de paiement communs). Chaque ligne devient une offre ; **tout ou rien** : si une ligne échoue, les précédentes sont retirées. Renvoie `publicationId`. |
+| DELETE | `/api/v1/exchange/publications/:publicationId` | Auth | Retirer toutes les lignes encore actives d'une publication. |
+| GET | `/api/v1/exchange/offers/mine` | Auth | Mes offres (`statut=active|inactive|all`, `publicationId`). |
+| DELETE | `/api/v1/exchange/offers/:offerId` | Auth | Le vendeur retire son offre ; le reste réservé est libéré. |
+| POST | `/api/v1/exchange/offers/:offerId/buy` | Auth | Acheter `quantiteA` ; `detentaireBId` / `depotBId` facultatifs (lieu de paiement accepté). Enregistre une transaction `ECHANGE` APPROVED. |
+
+Achat : prise atomique de la quantité dans l'offre (`$inc` conditionnel), libération de la réservation, puis deux virements de droit (A : V→X chez W ; B : X→V chez Y). Si le second échoue, le premier est inversé et la quantité rendue à l'offre. Voir §9.6. Le montant payé `quantiteA × taux` est arrondi aux décimales du produit B (§9.8).
 
 ### 5.17 Audit (`/api/v1/audit/audit`)
 
@@ -461,6 +477,21 @@ flowchart LR
 | POST | `/api/v1/mail/test` | — | Envoyer un email de test. |
 | GET | `/api/v1/mail/status` | — | Statistiques de la file d'envoi. |
 | GET | `/api/v1/mail/deliverability` | — | Rapport SPF/DKIM/DMARC. |
+
+### 5.20 Conventions à terme (`/api/v1/conventions`)
+
+| Méthode | Route | Guard | Description |
+|---------|-------|-------|-------------|
+| POST | `/api/v1/conventions` | Auth | Créer une convention (201) et la soumettre aux signatures. Aucun solde touché. |
+| GET | `/api/v1/conventions/mine` | Auth | Conventions dont je suis initiateur ou partie prenante (`statut` facultatif, paginé). |
+| GET | `/api/v1/conventions/to-sign` | Auth | Conventions en attente que je n'ai pas signées. |
+| GET | `/api/v1/conventions/:id` | Auth | Détail (initiateur, parties, détenteurs des échéances, Admin). |
+| PATCH | `/api/v1/conventions/:id/sign` | Auth | Signer. À la dernière signature : `ACTIVE`. |
+| PATCH | `/api/v1/conventions/:id/refuse` | Auth | Une partie refuse (`{ motif? }`) : `ANNULEE`. |
+| PATCH | `/api/v1/conventions/:id/cancel` | Auth | L'initiateur annule avant activation : `ANNULEE`. |
+| POST | `/api/v1/conventions/:id/echeances/:echeanceId/execute` | Auth | Le **débiteur** exécute une échéance échue : virement de droit de chaque ligne vers le créancier, une transaction `VIREMENT_DROIT` par ligne. Dernière échéance : `TERMINEE`. |
+
+Règles de création : au moins 2 parties prenantes distinctes et confirmées ; pour chaque échéance, débiteur et créancier parmi les parties et différents, site appartenant au détenteur, produits validés, quantités > 0, date non passée. Pas de tâche planifiée : l'exécution est manuelle (voir §9.7).
 
 ---
 
@@ -539,7 +570,7 @@ Champs : `email` (unique), `password` (select:false, bcrypt), `userType` (`BUYER
 
 ### 7.7 Product (`products.schema.ts`) → `products`
 
-`codeCPC`, `productName`, `productDescription`, `categoryId` (→ CpcProduct), `productCategory`, `productImage`, `productOwnerId` (→ User), `productValidation` (défaut `false`), `productVolume`, `productHauteur`, `productLargeur`, `productLongueur`, `productPoids`, `isStocker` (défaut `false`). Virtuals activés.
+`codeCPC`, `productName`, `productDescription`, `categoryId` (→ CpcProduct), `productCategory`, `productImage`, `productOwnerId` (→ User), `productValidation` (défaut `false`), `decimales` (0 à 6, défaut 6 ; absent sur les anciens produits = 6), `productVolume`, `productHauteur`, `productLargeur`, `productLongueur`, `productPoids`, `isStocker` (défaut `false`). Virtuals activés.
 
 ### 7.8 CpcProduct (`cpc.schema.ts`) → `cpcproducts`
 
@@ -574,7 +605,7 @@ Champs : `email` (unique), `password` (select:false, bcrypt), `userType` (`BUYER
 |-------|------|-------|
 | `transactionNumber` | string | unique (ULID). |
 | `type` | enum | `DÉPÔT|RETRAIT|INITIALISATION|VENTE|VIREMENT_DROIT|ECHANGE`. |
-| `status` | enum | `PENDING|APPROVED|REJECTED` (défaut `PENDING`). |
+| `status` | enum | `PENDING|APPROVED|REJECTED|CANCELLED|AWAITING_CONFIRMATION` (défaut `PENDING`). |
 | `initiatorId` | ObjectId → User | Initiateur. |
 | `recipientId` | ObjectId → User | Destinataire. |
 | `productId` | ObjectId → Product | Produit. |
@@ -584,6 +615,8 @@ Champs : `email` (unique), `password` (select:false, bcrypt), `userType` (`BUYER
 | `detentaire` / `ayant_droit` | ObjectId → User | |
 | `approvedAt` / `approuveurId` / `motifRejet` | — | Workflow. |
 | `observations` | string | |
+| `cancelledAt` / `motifAnnulation` | Date / string | Annulation par l'initiateur (`CANCELLED`). |
+| `confirmedAt` / `confirmedBy` | Date / ObjectId → User | Confirmation de réception d'un retrait. |
 | `linkedStockMovementId` | ObjectId → StockMovement | Mouvement lié. |
 | `metadata` / `isActive` | Object / boolean | |
 
@@ -601,7 +634,8 @@ Index composites : `{transactionNumber,status}`, `{initiatorId,type}`, `{recipie
 
 - `CartItem` (sous-document `_id:false`) : `shopItemId` (→ ShopAvailable), `productId`, `vendeurId`, `siteId`, `productName`, `productImage`, `quantite` (min 1), `prixUnitaire`, `addedAt`.
 - `Cart` → `carts` : `userId` (→ User, unique), `items` (`CartItem[]`).
-- `Order` → `orders` : `userId` (→ User), `items` (`CartItem[]`), `total`, `status` (`PENDING|APPROVED|REJECTED|CANCELLED`), `transactionIds` (→ Transaction[]).
+- `OrderItem` (sous-document `_id:false`) : les champs de `CartItem`, plus `transactionId` (→ Transaction) et `transactionStatus` (dernier statut lu). Absents sur les commandes antérieures.
+- `Order` → `orders` : `userId` (→ User), `items` (`OrderItem[]`, seulement les articles dont la VENTE a été créée), `total`, `status` (`PENDING|APPROVED|PARTIALLY_APPROVED|REJECTED|CANCELLED`, déduit des transactions), `transactionIds` (→ Transaction[]), `cancelledAt`.
 
 ### 7.16 Tender / Bid (`tender.schema.ts`)
 
@@ -610,7 +644,16 @@ Index composites : `{transactionNumber,status}`, `{initiatorId,type}`, `{recipie
 
 ### 7.17 ExchangeOffer (`exchange.schema.ts`) → `exchangeoffers`
 
-`vendeurId`, `productAId`, `quantiteA`, `detentaireAId`, `depotAId`, `productBId`, `tauxEchange`, `acceptedDetenteurBIds` (User[]), `isActive`.
+`vendeurId`, `productAId`, `quantiteA` (reste disponible), `detentaireAId`, `depotAId`, `productBId`, `tauxEchange`, `acceptedDetenteurBIds` (User[], union des détenteurs acceptés), `acceptedPaymentLocations` (`[{ detenteurId, siteId }]`, `_id:false`), `isReserved` (défaut `false` : offres antérieures à la réservation), `isActive`, `cancelledAt`, `publicationId` (indexé, commun aux lignes d'une publication, `null` pour une offre seule). Index `{isActive, tauxEchange}` en plus des index par produit et vendeur.
+
+### 7.17 bis Convention (`conventions/convention.schema.ts`) → `conventions`
+
+- `initiatorId` (→ User), `objet`, `description`.
+- `parties` : `[{ userId (→ User), signedAt }]` (`_id:false`).
+- `statut` : `EN_ATTENTE_SIGNATURES|ACTIVE|TERMINEE|ANNULEE`.
+- `echeances` : `[{ _id, numero, dateEcheance, debiteurId, creancierId, detentaireId, siteId, lignes: [{ productId, quantite }], statut: A_VENIR|EN_COURS|EXECUTEE, executedAt, transactionIds }]`.
+- `activatedAt`, `completedAt`, `cancelledAt`, `cancelledBy`, `motifAnnulation`.
+- Index `{'parties.userId', statut, createdAt}` et `{initiatorId, createdAt}`.
 
 ### 7.18 MailJob (`mail/schemas/mail-job.schema.ts`) → `mail_queue` (explicite)
 
@@ -618,7 +661,7 @@ Index composites : `{transactionNumber,status}`, `{initiatorId,type}`, `{recipie
 
 ### 7.19 Récapitulatif des collections
 
-`users`, `userverificationtokens`, `refreshtokens`, `auditlogs`, `sites`, `products`, `cpcproducts`, `actifs`, `passifs`, `stockmovements`, `transactions`, `notifications`, `shopavailables`, `carts`, `orders`, `tenders`, `bids`, `exchangeoffers`, `mail_queue`.
+`users`, `userverificationtokens`, `refreshtokens`, `auditlogs`, `sites`, `products`, `cpcproducts`, `actifs`, `passifs`, `stockmovements`, `transactions`, `notifications`, `shopavailables`, `carts`, `orders`, `tenders`, `bids`, `exchangeoffers`, `conventions`, `mail_queue`.
 
 ---
 
@@ -719,7 +762,8 @@ La voie formelle DÉPÔT converge vers la voie immédiate : `applyDepositMovemen
 ```ts
 // transactions.schema.ts
 enum TransactionType { DÉPÔT, RETRAIT, INITIALISATION, VENTE, VIREMENT_DROIT, ECHANGE }
-enum TransactionStatus { PENDING, APPROVED, REJECTED }
+enum TransactionStatus { PENDING, APPROVED, REJECTED, CANCELLED, AWAITING_CONFIRMATION }
+// CLOSED_WITHOUT_EFFECT_STATUSES = [REJECTED, CANCELLED] : closes sans mouvement
 enum MovementType { ACTIF, PASSIF } // type de ligne du grand livre
 
 // stock-movement.schema.ts
@@ -730,8 +774,8 @@ enum MovementType { DEPOT='DEPOT', RETRAIT='RETRAIT', TRANSFERT='TRANSFERT', VIR
 
 Dans `approveTransaction` :
 
-1. Chargement de la transaction (`findById`), contrôle `status === PENDING`.
-2. Affectation **en mémoire** `status = APPROVED`, `approuveurId`, `approvedAt`.
+1. Chargement de la transaction (`findById`), contrôle d'accès (destinataire ou Admin, sinon 403), contrôle `status === PENDING`.
+2. Affectation **en mémoire** `status = APPROVED` (ou `AWAITING_CONFIRMATION` pour un retrait chez un autre détenteur), `approuveurId` = appelant, `approvedAt`.
 3. `applyTransactionMovements(transaction)` → applique les mouvements (dépôt/retrait/initialisation/vente).
 4. `transaction.save()` → **persiste** le statut APPROVED et `linkedStockMovementId`.
 
@@ -739,7 +783,38 @@ Dans `approveTransaction` :
 
 À l'inverse, `rejectTransaction` persiste `REJECTED` **avant** de libérer les réservations.
 
-Les types `INITIALISATION` et `VIREMENT_DROIT` sont créés directement `APPROVED` (pas d'étape d'approbation). `ECHANGE` est déclaré mais **non traité** dans `applyTransactionMovements`.
+Les types `INITIALISATION` et `VIREMENT_DROIT` sont créés directement `APPROVED` (pas d'étape d'approbation). `ECHANGE` n'est jamais `PENDING` : il est enregistré `APPROVED` par l'échange public, une fois les mouvements appliqués (`recordAppliedTransaction`), et n'est donc pas traité par `applyTransactionMovements`.
+
+`cancelTransaction` (initiateur) passe atomiquement `PENDING → CANCELLED` puis libère les réservations, comme un rejet (`releaseReservations`).
+
+### 9.6 Virement de droit, échange public, convention : une seule brique
+
+`TransactionsService.applyRightTransfer({ detentaireId, depotId, productId, fromId, toId, quantite })` :
+
+1. `transferAyantDroitWithinDetentaire` : les deux lignes d'actif (celle du détenteur et celle de l'ayant droit) changent d'ayant droit ;
+2. `decreasePassifByCreditor(detentaire, produit, fromId)` puis `addOrIncreasePassif(detentaire, …, toId)` : **le détenteur reste débiteur**, seul son créancier change.
+
+Le virement de droit, l'achat sur une offre d'échange (deux appels : A puis B) et l'exécution d'une échéance de convention (un appel par ligne) l'utilisent. L'ancien code de l'échange (v1 et `src/v2/movements`) appelait `transferDebtorByCreditor`, qui changeait le débiteur et créait une fausse dette de l'acheteur envers le détenteur ; c'est corrigé.
+
+Pas de transaction MongoDB (replica set non garanti) : la cohérence repose sur des `findOneAndUpdate` conditionnels (prise de quantité dans une offre, verrou `EN_COURS` d'une échéance, signature) et sur une compensation explicite en cas d'échec partiel.
+
+### 9.7 Retrait en 3 étapes
+
+Pour un retrait chez un **autre** détenteur :
+
+1. Création (`PENDING`) : réservations à l'origine, comme avant.
+2. Approbation par le détenteur (`AWAITING_CONFIRMATION`) : l'origine et le passif sont soldés ; à destination, la quantité est ajoutée **en attente** (`addOrIncreaseActifEnAttente`).
+3. Confirmation par le retrayant (`APPROVED`) : `confirmPendingActifAtDestination` ; `confirmedAt` / `confirmedBy` renseignés.
+
+Un retrait de son propre stock reste en 2 étapes (directement `APPROVED`). Les retraits `AWAITING_CONFIRMATION` comptent dans le solde déposé déjà retiré (`getSoldeDepose`).
+
+### 9.8 Précision des quantités (décimales par produit)
+
+`src/v1/products/product-precision.ts` : `decimalesOf(product)` (repli à 6), `hasValidPrecision(q, d)` (tolérance aux erreurs binaires, `0.1 + 0.2` passe à 1 décimale) et `roundToDecimales(v, d)`.
+
+- **Quantités saisies** : `ProductService.assertQuantityPrecision(productId, quantite)` répond 400 si la quantité a trop de décimales (404 si le produit n'existe pas). Il est appelé par `createDeposit`, `createReturn`, `createInitialization`, `createVente`, `createVirementDroit` (et leurs variantes bulk), `ExchangeService.createOffer` / `buyOffer`, et à la création d'une convention (chaque ligne).
+- **Quantités calculées** : la contrepartie d'une VENTE et le paiement d'un achat d'offre (`quantiteA × taux`) sont arrondis au plus proche selon les décimales du produit de contrepartie. Un paiement arrondi à 0 est refusé.
+- Non couverts : les mouvements immédiats `/stocks` et la v2.
 
 ---
 

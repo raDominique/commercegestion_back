@@ -7,6 +7,7 @@ import {
   IsPositive,
   Min,
   IsString,
+  MaxLength,
 } from 'class-validator';
 
 export class CreateDepositDto {
@@ -209,12 +210,15 @@ export class CreateVirementDroitDto {
 
 export class ApproveTransactionDto {
   @ApiProperty({
-    description: "ID de l'approbateur",
+    description:
+      "Obsolète et ignoré : l'approbateur est toujours l'utilisateur connecté.",
     example: '69989c5cdff25ef7fe0a460f',
+    required: false,
+    deprecated: true,
   })
+  @IsOptional()
   @IsMongoId()
-  @IsNotEmpty()
-  approuveurId!: string;
+  approuveurId?: string;
 
   @ApiProperty({ description: 'Observations', required: false })
   @IsOptional()
@@ -290,15 +294,31 @@ export class CreateVenteDto {
 
 export class RejectTransactionDto {
   @ApiProperty({
-    description: 'ID de celui qui rejette',
+    description:
+      "Obsolète et ignoré : celui qui rejette est toujours l'utilisateur connecté.",
     example: '69989c5cdff25ef7fe0a460f',
+    required: false,
+    deprecated: true,
   })
+  @IsOptional()
   @IsMongoId()
-  @IsNotEmpty()
-  approuveurId!: string;
+  approuveurId?: string;
 
   @ApiProperty({ description: 'Raison du rejet', example: 'Stock insuffisant' })
   @IsNotEmpty()
   @IsString()
   motifRejet!: string;
+}
+
+export class CancelTransactionDto {
+  @ApiProperty({
+    description:
+      "Raison de l'annulation (facultative, transmise au destinataire)",
+    required: false,
+    example: 'Erreur de quantité',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  motif?: string;
 }

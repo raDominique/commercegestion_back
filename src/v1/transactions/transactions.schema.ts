@@ -16,7 +16,15 @@ export enum TransactionStatus {
   PENDING = 'PENDING', // En attente de validation
   APPROVED = 'APPROVED', // Approuvée
   REJECTED = 'REJECTED', // Rejetée
+  CANCELLED = 'CANCELLED', // Annulée par l'initiateur avant validation
+  AWAITING_CONFIRMATION = 'AWAITING_CONFIRMATION', // Retrait validé par le détenteur, réception à confirmer par le retrayant
 }
+
+/** Statuts qui ne déplacent rien : la transaction est close sans effet. */
+export const CLOSED_WITHOUT_EFFECT_STATUSES: readonly TransactionStatus[] = [
+  TransactionStatus.REJECTED,
+  TransactionStatus.CANCELLED,
+];
 
 export enum MovementType {
   ACTIF = 'ACTIF', // Mouvement d'actif
@@ -109,6 +117,20 @@ export class Transaction {
 
   @Prop({ type: String, default: null })
   observations: string; // Observations ou notes sur la transaction
+
+  // Annulation par l'initiateur (statut CANCELLED)
+  @Prop({ type: Date, default: null })
+  cancelledAt: Date;
+
+  @Prop({ type: String, default: null })
+  motifAnnulation: string;
+
+  // Confirmation de réception d'un retrait (AWAITING_CONFIRMATION -> APPROVED)
+  @Prop({ type: Date, default: null })
+  confirmedAt: Date;
+
+  @Prop({ type: Types.ObjectId, ref: 'User', default: null })
+  confirmedBy: Types.ObjectId;
 
   // SOLUTION 1: Lien vers StockMovement créé à l'approbation
   @Prop({

@@ -9,6 +9,21 @@ import { TransactionType } from 'src/v1/transactions/transactions.schema';
  * Responsabilité unique : construire le payload (destinataire, sujet, template, contexte)
  * et le déléguer au MailQueueService pour l'envoi différé et le rate limiting.
  */
+/** Contenu du mail générique `operation-notification`. */
+export interface OperationMailParams {
+  title: string;
+  /** Couleur de l'en-tête : info, success, warning ou error. */
+  tone: 'info' | 'success' | 'warning' | 'error';
+  recipientName: string;
+  message: string;
+  reference?: string;
+  details?: { label: string; value: string | number }[];
+  reason?: string;
+  actionText?: string;
+  /** Chemin du front ouvert par le bouton (défaut : /transactions). */
+  linkPath?: string;
+}
+
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
@@ -545,6 +560,27 @@ export class MailService {
       subject,
       template,
       context: { ...context, appName: this.appName },
+    });
+  }
+
+  /**
+   * Notification générique d'une opération (annulation, confirmation de
+   * réception, échange public, convention à terme…). Gabarit unique
+   * `operation-notification`.
+   */
+  async notificationOperation(to: string, params: OperationMailParams) {
+    await this.mailQueue.enqueue({
+      to,
+      subject: `${params.title} - ${this.appName}`,
+      template: 'operation-notification',
+      context: {
+        ...params,
+        details: params.details ?? [],
+        currentDate: new Date().toLocaleString('fr-FR'),
+        dashboardLink: `${this.frontUrl}${params.linkPath ?? '/transactions'}`,
+        supportLink: `${this.frontUrl}/support`,
+        appName: this.appName,
+      },
     });
   }
 

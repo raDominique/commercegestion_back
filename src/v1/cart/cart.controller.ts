@@ -28,6 +28,7 @@ import {
 } from '../../shared/bulk';
 import { UpdateCartItemDto } from './dto/update-cart-item.dto';
 import { CheckoutDto } from './dto/checkout.dto';
+import { CancelOrderDto } from './dto/cancel-order.dto';
 import { Auth } from '../auth';
 import type { AuthenticatedRequest } from '../auth/interfaces/authenticated-user.interface';
 
@@ -150,7 +151,7 @@ export class CartController {
   @ApiOperation({
     summary: "Valider le panier et créer les transactions d'achat",
     description:
-      'Crée une transaction VENTE par article dans le panier, regroupe dans une commande, puis vide le panier.',
+      "Crée une transaction VENTE par article dans le panier et les regroupe dans une commande. Les articles placés sortent du panier ; ceux dont la transaction n'a pas pu être créée y restent (raison dans `errors`, statut `partial_success`).",
   })
   @ApiBody({ type: CheckoutDto })
   @ApiResponse({ status: 201, description: 'Commande créée avec succès.' })
@@ -165,7 +166,11 @@ export class CartController {
 
   @Get('orders')
   @Auth()
-  @ApiOperation({ summary: 'Historique de mes commandes avec pagination' })
+  @ApiOperation({
+    summary: 'Historique de mes commandes avec pagination',
+    description:
+      'Le statut de chaque commande est recalculé à partir de ses transactions VENTE : PENDING (au moins une en attente du vendeur), APPROVED (toutes approuvées), PARTIALLY_APPROVED (certaines approuvées, les autres rejetées ou annulées), REJECTED (aucune approuvée), CANCELLED (toutes annulées). Chaque article porte `transactionId` et `transactionStatus`.',
+  })
   @ApiQuery({
     name: 'page',
     required: false,
@@ -202,5 +207,32 @@ export class CartController {
     @Req() req: AuthenticatedRequest,
   ) {
     return this.cartService.getOrderById(req.user.userId, orderId);
+  }
+
+  @Patch('orders/:orderId/cancel')
+  @Auth()
+  @ApiOperation({
+    summary: 'Annuler une commande',
+    description:
+      "Annule les transactions de la commande encore en attente (PENDING) : les quantités réservées chez les vendeurs sont libérées et chaque vendeur est prévenu. Les transactions déjà approuvées ou rejetées ne changent pas. Si un vendeur a statué entre-temps, l'annulation de sa transaction est listée dans `errors` (`partial_success`).",
+  })
+  @ApiParam({ name: 'orderId', description: 'ID de la commande' })
+  @ApiBody({ type: CancelOrderDto, required: false })
+  @ApiResponse({
+    status: 200,
+    description: 'Commande annulée (en tout ou partie).',
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Aucune transaction de la commande ne peut être annulée.',
+  })
+  @ApiResponse({ status: 401, description: 'Non authentifié.' })
+  @ApiResponse({ status: 404, description: 'Commande introuvable.' })
+  async cancelOrder(
+    @Param('orderId') orderId: string,
+    @Body() dto: CancelOrderDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.cartService.cancelOrder(req.user.userId, orderId, dto?.motif);
   }
 }

@@ -5,12 +5,17 @@ import { CartService } from './cart.service';
 import { CartController } from './cart.controller';
 import { ShopAvailableModule } from '../shop-available/shop-available.module';
 import { TransactionsModule } from '../transactions/transactions.module';
+import {
+  Transaction,
+  TransactionSchema,
+} from '../transactions/transactions.schema';
 
 @Module({
   imports: [
     MongooseModule.forFeature([
       { name: Cart.name, schema: CartSchema },
       { name: Order.name, schema: OrderSchema },
+      { name: Transaction.name, schema: TransactionSchema },
     ]),
     ShopAvailableModule,
     TransactionsModule,

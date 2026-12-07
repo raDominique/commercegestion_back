@@ -4,11 +4,14 @@ import { BadRequestException } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { TransactionsService } from './transactions.service';
 import { TransactionStatus } from './transactions.schema';
+import { CreateDepositDto } from './dto/create-transaction.dto';
 
 describe('TransactionsService approval', () => {
   it('keeps a transaction pending when its accounting movements fail', async () => {
+    const recipientId = new Types.ObjectId();
     const transaction: any = {
       status: TransactionStatus.PENDING,
+      recipientId,
       save: jest.fn(),
     };
     const transactionModel: any = {
@@ -33,9 +36,11 @@ describe('TransactionsService approval', () => {
       .mockRejectedValue(new Error('Impossible de créer les écritures'));
 
     await expect(
-      service.approveTransaction('transaction-id', {
-        approuveurId: new Types.ObjectId().toString(),
-      }),
+      service.approveTransaction(
+        'transaction-id',
+        {},
+        { userId: recipientId.toString(), isAdmin: false },
+      ),
     ).rejects.toThrow('Impossible de créer les écritures');
 
     expect(transaction.save).not.toHaveBeenCalled();
@@ -143,9 +148,10 @@ describe('TransactionsService bulk creation', () => {
       total: 1,
     });
 
-    const result = await service.createDepositBulk({
-      items: [item(1), item(2)],
-    });
+    const result = await service.createDepositBulk(
+      { items: [item(1), item(2)] as CreateDepositDto[] },
+      'user-id',
+    );
 
     expect(result.status).toBe('success');
     expect(result.total).toBe(2);
