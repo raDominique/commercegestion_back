@@ -353,8 +353,10 @@ flowchart LR
 | POST | `/api/v1/transactions/deposit` | Auth | Crée un DÉPÔT **PENDING** (201). `ayant_droit` doit être l'utilisateur connecté (403 sinon), comme pour le retrait. |
 | POST | `/api/v1/transactions/return` | Auth | Crée un RETRAIT **PENDING** (201). |
 | POST | `/api/v1/transactions/initialization` | Auth | Initialisation de stock (créée directement APPROVED). |
-| POST | `/api/v1/transactions/virement-droit` | Auth | Virement de droit X→Z (exécuté immédiatement). |
-| POST | `/api/v1/transactions/vente` | Auth | Crée une VENTE / échange PENDING. |
+| POST | `/api/v1/transactions/virement-droit` | Auth | Virement de droit X→Z (exécuté immédiatement). Sur son propre site, le détenteur peut virer tout ce qu'il détient ; sa part propre peut devenir négative. |
+| GET | `/api/v1/transactions/virement-droit/sources` | Auth | Lignes de l'écran Virement de droit : `quantiteDetenue`, `soldeActifPassif` (peut être négatif), `quantiteMaxVirable`. |
+| POST | `/api/v1/transactions/echange-prive` | Auth | Échange privé de droits (écran Achat/Vente) : A et B réservés, `ECHANGE_PRIVE` **PENDING**, validé par la contrepartie. Version `/bulk` disponible. |
+| POST | `/api/v1/transactions/vente` | Auth | Crée une VENTE / échange PENDING (passage en caisse du panier). |
 | PATCH | `/api/v1/transactions/:id/approve` | Auth | Approuve et applique les mouvements. Réservé au **destinataire** ou à un Admin (403 sinon). Un retrait chez un autre détenteur passe en `AWAITING_CONFIRMATION`. |
 | PATCH | `/api/v1/transactions/:id/reject` | Auth | Rejette et libère les réservations. Réservé au destinataire ou à un Admin. |
 | PATCH | `/api/v1/transactions/:id/cancel` | Auth | L'**initiateur** annule une transaction `PENDING` (`CANCELLED`), corps `{ motif? }`. Réservations libérées, destinataire prévenu. |
@@ -604,7 +606,7 @@ Champs : `email` (unique), `password` (select:false, bcrypt), `userType` (`BUYER
 | Champ | Type | Notes |
 |-------|------|-------|
 | `transactionNumber` | string | unique (ULID). |
-| `type` | enum | `DÉPÔT|RETRAIT|INITIALISATION|VENTE|VIREMENT_DROIT|ECHANGE`. |
+| `type` | enum | `DÉPÔT|RETRAIT|INITIALISATION|VENTE|VIREMENT_DROIT|ECHANGE|ECHANGE_PRIVE`. |
 | `status` | enum | `PENDING|APPROVED|REJECTED|CANCELLED|AWAITING_CONFIRMATION` (défaut `PENDING`). |
 | `initiatorId` | ObjectId → User | Initiateur. |
 | `recipientId` | ObjectId → User | Destinataire. |
@@ -761,7 +763,7 @@ La voie formelle DÉPÔT converge vers la voie immédiate : `applyDepositMovemen
 
 ```ts
 // transactions.schema.ts
-enum TransactionType { DÉPÔT, RETRAIT, INITIALISATION, VENTE, VIREMENT_DROIT, ECHANGE }
+enum TransactionType { DÉPÔT, RETRAIT, INITIALISATION, VENTE, VIREMENT_DROIT, ECHANGE, ECHANGE_PRIVE }
 enum TransactionStatus { PENDING, APPROVED, REJECTED, CANCELLED, AWAITING_CONFIRMATION }
 // CLOSED_WITHOUT_EFFECT_STATUSES = [REJECTED, CANCELLED] : closes sans mouvement
 enum MovementType { ACTIF, PASSIF } // type de ligne du grand livre
@@ -783,7 +785,7 @@ Dans `approveTransaction` :
 
 À l'inverse, `rejectTransaction` persiste `REJECTED` **avant** de libérer les réservations.
 
-Les types `INITIALISATION` et `VIREMENT_DROIT` sont créés directement `APPROVED` (pas d'étape d'approbation). `ECHANGE` n'est jamais `PENDING` : il est enregistré `APPROVED` par l'échange public, une fois les mouvements appliqués (`recordAppliedTransaction`), et n'est donc pas traité par `applyTransactionMovements`.
+Les types `INITIALISATION` et `VIREMENT_DROIT` sont créés directement `APPROVED` (pas d'étape d'approbation). `ECHANGE` n'est jamais `PENDING` : il est enregistré `APPROVED` par l'échange public, une fois les mouvements appliqués (`recordAppliedTransaction`), et n'est donc pas traité par `applyTransactionMovements`. `ECHANGE_PRIVE` est créé `PENDING` (A et B réservés) ; à l'approbation par la contrepartie, `applyEchangePriveMovements` applique deux transferts de droit (8 mouvements élémentaires).
 
 `cancelTransaction` (initiateur) passe atomiquement `PENDING → CANCELLED` puis libère les réservations, comme un rejet (`releaseReservations`).
 

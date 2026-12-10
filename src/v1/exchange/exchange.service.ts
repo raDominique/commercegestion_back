@@ -552,7 +552,7 @@ export class ExchangeService {
     let candidates = this.paymentCandidates(offer);
     if (candidates.length === 0) {
       throw new BadRequestException(
-        'Aucun lieu de paiement accepté pour la contrepartie (produit B)',
+        'Aucun détenteur de contrepartie accepté pour le produit B',
       );
     }
 
@@ -568,7 +568,7 @@ export class ExchangeService {
     }
     if (candidates.length === 0) {
       throw new BadRequestException(
-        "Le lieu de paiement choisi n'est pas accepté par cette offre",
+        "Le détenteur de contrepartie choisi n'est pas accepté par cette offre",
       );
     }
 
@@ -589,7 +589,7 @@ export class ExchangeService {
     }
 
     throw new BadRequestException(
-      `Contrepartie insuffisante : il vous faut ${qtyB} de produit B disponible dans un lieu accepté par l'offre`,
+      `Contrepartie insuffisante : il vous faut ${qtyB} de produit B disponible chez un détenteur de contrepartie accepté par l'offre`,
     );
   }
 

@@ -14,6 +14,7 @@ import {
   CreateInitializationDto,
   CreateReturnDto,
   CreateVenteDto,
+  CreateEchangePriveDto,
   CreateVirementDroitDto,
 } from './create-transaction.dto';
 import { BULK_MAX_ITEMS, BulkIdsDto } from '../../../shared/bulk';
@@ -81,6 +82,19 @@ export class BulkCreateVenteDto {
   @ValidateNested({ each: true })
   @Type(() => CreateVenteDto)
   items!: CreateVenteDto[];
+}
+
+export class BulkCreateEchangePriveDto {
+  @ApiProperty({
+    type: [CreateEchangePriveDto],
+    description: `Lignes d'échange privé à créer (1 à ${BULK_MAX_ITEMS})`,
+  })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(BULK_MAX_ITEMS)
+  @ValidateNested({ each: true })
+  @Type(() => CreateEchangePriveDto)
+  items!: CreateEchangePriveDto[];
 }
 
 /** Approbation en masse : l'approbateur est l'utilisateur authentifié. */

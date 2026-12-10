@@ -29,6 +29,7 @@ import {
   CreateReturnDto,
   CreateInitializationDto,
   CreateVenteDto,
+  CreateEchangePriveDto,
   CreateVirementDroitDto,
   ApproveTransactionDto,
   RejectTransactionDto,
@@ -39,6 +40,7 @@ import {
   BulkCreateReturnDto,
   BulkCreateInitializationDto,
   BulkCreateVenteDto,
+  BulkCreateEchangePriveDto,
   BulkCreateVirementDroitDto,
   BulkApproveTransactionsDto,
   BulkRejectTransactionsDto,
@@ -331,13 +333,75 @@ Erreurs possibles:
   }
 
   /**
+   * Échange privé de droits entre deux membres (écran « Achat/Vente »).
+   */
+  @Post('echange-prive')
+  @Auth()
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary: 'Échange privé de droits (écran Achat/Vente)',
+    description: `L'initiateur (membre connecté) cède \`quantiteA\` du produit A détenu par \`detentaireAId\` sur \`depotAId\`.
+La contrepartie (\`contrepartieUserId\`) cède en retour \`quantiteA × rapportEchange\` du produit B détenu par \`detentaireBId\` sur \`depotBId\`
+(arrondi aux décimales du produit B).
+
+Aucun mouvement physique : la marchandise reste chez ses détenteurs, seuls les ayants-droit et les créanciers changent.
+
+Flux :
+1. Création → PENDING ; A et B sont réservés (« En vente particulier » dans les actifs des deux membres).
+2. La contrepartie approuve (\`PATCH /transactions/:id/approve\`) → 8 mouvements élémentaires (deux transferts de droit).
+3. Rejet par la contrepartie ou annulation par l'initiateur → réservations libérées.
+
+Chaque site doit appartenir à son détenteur (\`GET /sites/by-user/:userId\`).`,
+  })
+  @ApiResponse({ status: 201, description: 'Échange privé créé (PENDING)' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Produits identiques, contrepartie = initiateur, site hors détenteur, précision ou quantité insuffisante',
+  })
+  @ApiResponse({ status: 401, description: 'Non authentifié' })
+  @ApiBody({ type: CreateEchangePriveDto })
+  async createEchangePrive(
+    @Req() req: Request & { user: { userId: string } },
+    @Body() dto: CreateEchangePriveDto,
+  ) {
+    return this.transactionsService.createEchangePrive(dto, req.user.userId);
+  }
+
+  @Post('echange-prive/bulk')
+  @Auth()
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary: "Créer plusieurs lignes d'échange privé en une requête",
+    description: bulkDescription(
+      'Body `{ items: [...] }`',
+      'POST /transactions/echange-prive',
+    ),
+  })
+  @ApiResponse({ status: 201, ...BULK_RESPONSE_OK })
+  @ApiResponse(BULK_RESPONSE_400)
+  @ApiResponse({ status: 401, description: 'Non authentifié' })
+  @ApiBody({ type: BulkCreateEchangePriveDto })
+  async createEchangePriveBulk(
+    @Req() req: Request & { user: { userId: string } },
+    @Body() dto: BulkCreateEchangePriveDto,
+  ) {
+    return this.transactionsService.createEchangePriveBulk(
+      dto,
+      req.user.userId,
+    );
+  }
+
+  /**
    * Crée une transaction d'achat/vente
    */
   @Post('vente')
   @Auth()
   @ApiOperation({
     summary: 'Acheter/Échanger un actif (Créer une transaction VENTE)',
-    description: `Un membre achète ou échange un actif avec un autre membre.
+    description: `Utilisé par le passage en caisse du panier. L'écran « Achat/Vente » doit utiliser \`POST /transactions/echange-prive\`.
+
+Un membre achète ou échange un actif avec un autre membre.
 
 La contrepartie peut être monétaire (pas de produit de contrepartie) ou un autre produit (échange).
 Le rapport d'échange remplace le prix unitaire:
@@ -825,6 +889,42 @@ Erreurs : 400 si la transaction n'attend pas de confirmation, 403 si l'appelant 
     @Param('id') id: string,
   ) {
     return this.transactionsService.confirmReception(id, req.user.userId);
+  }
+
+  /**
+   * Source de l'écran « Virement de droit ».
+   */
+  @Get('virement-droit/sources')
+  @Auth()
+  @ApiOperation({
+    summary: 'Quantités virables du membre connecté (écran Virement de droit)',
+    description: `Une ligne par (détenteur, site, produit) :
+- Sur ses propres sites (\`chezAutreMembre: false\`) : \`quantiteDetenue\` = tout ce qu'il détient physiquement,
+  y compris pour d'autres déposants ; tout est virable (\`quantiteMaxVirable\` = \`quantiteDetenue\`).
+  \`soldeActifPassif\` = sa part propre (détenu − passifs envers les déposants), qui peut être négative.
+- Chez d'autres détenteurs (\`chezAutreMembre: true\`) : ses propres droits disponibles.
+
+Pour virer : \`POST /transactions/virement-droit\` avec \`detentaireId\`, \`siteId\`, \`productId\` de la ligne.`,
+  })
+  @ApiQuery({ name: 'search', required: false })
+  @ApiQuery({ name: 'page', required: false })
+  @ApiQuery({ name: 'limit', required: false })
+  @ApiResponse({
+    status: 200,
+    description: 'Liste paginée des lignes virables',
+  })
+  @ApiResponse({ status: 401, description: 'Non authentifié' })
+  async getVirementSources(
+    @Req() req: Request & { user: { userId: string } },
+    @Query('page') page?: number,
+    @Query('limit') limit?: number,
+    @Query('search') search?: string,
+  ) {
+    return this.transactionsService.getVirementSources(req.user.userId, {
+      page,
+      limit,
+      search,
+    });
   }
 
   /**

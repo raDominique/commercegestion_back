@@ -12,6 +12,10 @@ import { DashboardService } from './dashboard.service';
 import { Product, ProductSchema } from '../products/products.schema';
 import { Site, SiteSchema } from '../sites/sites.schema';
 import { User, UserSchema } from '../users/users.schema';
+import {
+  ExchangeOffer,
+  ExchangeOfferSchema,
+} from '../exchange/exchange.schema';
 
 @Module({
   imports: [
@@ -22,6 +26,7 @@ import { User, UserSchema } from '../users/users.schema';
       { name: Product.name, schema: ProductSchema },
       { name: Site.name, schema: SiteSchema },
       { name: User.name, schema: UserSchema },
+      { name: ExchangeOffer.name, schema: ExchangeOfferSchema },
     ]),
   ],
   controllers: [DashboardController],

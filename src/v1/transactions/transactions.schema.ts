@@ -10,6 +10,8 @@ export enum TransactionType {
   VENTE = 'VENTE',
   VIREMENT_DROIT = 'VIREMENT_DROIT',
   ECHANGE = 'ECHANGE',
+  /** Échange privé de droits entre deux membres, validé par la contrepartie. */
+  ECHANGE_PRIVE = 'ECHANGE_PRIVE',
 }
 
 export enum TransactionStatus {
