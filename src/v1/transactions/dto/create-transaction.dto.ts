@@ -292,6 +292,91 @@ export class CreateVenteDto {
   observations?: string;
 }
 
+/**
+ * Échange privé de droits entre deux membres (écran « Achat/Vente »).
+ * L'initiateur (Agent1) cède `quantiteA` de A détenu par `detentaireAId` sur
+ * `depotAId` ; la contrepartie (Agent2) cède en retour `quantiteA ×
+ * rapportEchange` de B détenu par `detentaireBId` sur `depotBId`. Aucun
+ * mouvement physique : seuls les ayants-droit et les créanciers changent.
+ */
+export class CreateEchangePriveDto {
+  @ApiProperty({
+    description: "ID du membre contrepartie (Agent2), qui valide l'échange",
+    example: '69989c5cdff25ef7fe0a4613',
+  })
+  @IsMongoId()
+  @IsNotEmpty()
+  contrepartieUserId!: string;
+
+  @ApiProperty({
+    description: "Détenteur du produit A cédé par l'initiateur",
+    example: '69989c5cdff25ef7fe0a460f',
+  })
+  @IsMongoId()
+  @IsNotEmpty()
+  detentaireAId!: string;
+
+  @ApiProperty({
+    description: 'Site du détenteur A où se trouve le produit A',
+    example: '69989c5cdff25ef7fe0a4610',
+  })
+  @IsMongoId()
+  @IsNotEmpty()
+  depotAId!: string;
+
+  @ApiProperty({
+    description: "Produit A cédé par l'initiateur",
+    example: '69989c5cdff25ef7fe0a4611',
+  })
+  @IsMongoId()
+  @IsNotEmpty()
+  productAId!: string;
+
+  @ApiProperty({ description: 'Quantité X de produit A cédée', example: 25 })
+  @IsNumber()
+  @IsPositive()
+  quantiteA!: number;
+
+  @ApiProperty({
+    description: 'Détenteur du produit B (contrepartie) cédé par Agent2',
+    example: '69989c5cdff25ef7fe0a4614',
+  })
+  @IsMongoId()
+  @IsNotEmpty()
+  detentaireBId!: string;
+
+  @ApiProperty({
+    description: 'Site du détenteur B où se trouve le produit B',
+    example: '69989c5cdff25ef7fe0a4615',
+  })
+  @IsMongoId()
+  @IsNotEmpty()
+  depotBId!: string;
+
+  @ApiProperty({
+    description: 'Produit B de contrepartie',
+    example: '69989c5cdff25ef7fe0a4616',
+  })
+  @IsMongoId()
+  @IsNotEmpty()
+  productBId!: string;
+
+  @ApiProperty({
+    description:
+      "Rapport d'échange : quantité de B pour 1 unité de A. " +
+      'Y = quantiteA × rapportEchange, arrondi aux décimales du produit B.',
+    example: 2500,
+  })
+  @IsNumber({ maxDecimalPlaces: 6 })
+  @IsPositive()
+  rapportEchange!: number;
+
+  @ApiProperty({ description: 'Observations', required: false })
+  @IsOptional()
+  @IsString()
+  observations?: string;
+}
+
 export class RejectTransactionDto {
   @ApiProperty({
     description:

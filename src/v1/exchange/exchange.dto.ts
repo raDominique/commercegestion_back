@@ -86,7 +86,7 @@ export class CreateExchangeOfferDto {
 
   @ApiPropertyOptional({
     description:
-      "Détenteurs Y acceptés pour le produit B, sur n'importe lequel de leurs sites. Sans détenteur ni lieu de paiement, le détenteur W du produit A est accepté.",
+      "Détenteurs Y acceptés pour le produit B, sur n'importe lequel de leurs sites. Sans détenteur de contrepartie accepté, le détenteur W du produit A est accepté.",
     example: ['69989c5cdff25ef7fe0a4701', '69989c5cdff25ef7fe0a4702'],
   })
   @IsOptional()
@@ -97,7 +97,7 @@ export class CreateExchangeOfferDto {
 
   @ApiPropertyOptional({
     description:
-      'Lieux de paiement précis (détenteur + site). Un détenteur listé ici n’est accepté que sur ces sites.',
+      'Détenteurs de contrepartie acceptés sur un site précis (détenteur + site). Un détenteur listé ici n’est accepté que sur ces sites.',
     type: [PaymentLocationDto],
   })
   @IsOptional()

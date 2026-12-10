@@ -37,6 +37,19 @@ export class SiteService {
     private readonly exportService: ExportService,
   ) {}
 
+  /** Vérifie que le site appartient au membre indiqué (siteUserID). */
+  async assertSiteBelongsTo(siteId: string, userId: string): Promise<void> {
+    const owned = await this.siteModel.exists({
+      _id: new Types.ObjectId(siteId),
+      siteUserID: new Types.ObjectId(userId),
+    });
+    if (!owned) {
+      throw new BadRequestException(
+        `Le site ${siteId} n'appartient pas au détenteur ${userId}`,
+      );
+    }
+  }
+
   /* ===================== CREATE ===================== */
   async create(
     dto: CreateSiteDto,

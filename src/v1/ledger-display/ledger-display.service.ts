@@ -12,9 +12,93 @@ import { Actif, ActifDocument } from '../actifs/actifs.schema';
 import { Passif, PassifDocument } from '../passifs/passifs.schema';
 import { User, UserDocument } from '../users/users.schema';
 import {
+  ExchangeOffer,
+  ExchangeOfferDocument,
+} from '../exchange/exchange.schema';
+import {
   ExportService,
   ExportResult,
 } from '../../shared/export/export.service';
+
+/** Références peuplées (lean) des lignes « En vente publique / particulier ». */
+interface PopulatedProduct {
+  _id: Types.ObjectId;
+  productName?: string;
+  codeCPC?: string;
+  productImage?: string | null;
+  prixUnitaire?: number | null;
+}
+interface PopulatedSite {
+  _id: Types.ObjectId;
+  siteName?: string;
+  siteAddress?: string;
+}
+interface PopulatedUser {
+  _id: Types.ObjectId;
+  userEmail?: string;
+}
+interface LeanPublicOffer {
+  _id: Types.ObjectId;
+  productAId?: PopulatedProduct | null;
+  productBId?: PopulatedProduct | null;
+  depotAId?: PopulatedSite | null;
+  detentaireAId?: PopulatedUser | null;
+  vendeurId?: PopulatedUser | null;
+  quantiteA: number;
+  tauxEchange: number;
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+interface LeanEchangePrive {
+  _id: Types.ObjectId;
+  transactionNumber: string;
+  productId?: PopulatedProduct | null;
+  contrepartieId?: PopulatedProduct | null;
+  siteOrigineId?: PopulatedSite | null;
+  siteDestinationId?: PopulatedSite | null;
+  detentaire?: PopulatedUser | null;
+  initiatorId?: PopulatedUser | null;
+  recipientId?: PopulatedUser | null;
+  quantite: number;
+  metadata?: { quantiteB?: number; detentaireBId?: string } | null;
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+
+/** Ligne d'actif réservée (offre publique ou échange privé en attente). */
+interface ReservedActifLine {
+  id: Types.ObjectId;
+  ids: string[];
+  transactionNumber: string | null;
+  type: 'ECHANGE_PUBLIC' | 'ECHANGE_PRIVE';
+  statut: 'EN_VENTE_PUBLIQUE' | 'EN_VENTE_PARTICULIER';
+  productId: Types.ObjectId | 'N/A';
+  productName: string;
+  productCode: string;
+  productImage: string | null;
+  quantite: number;
+  quantiteEnAttente: number;
+  quantiteDisponible: 0;
+  quantiteATransferer: 0;
+  quantiteMaxTransferable: 0;
+  quantiteRestantAVirer: 0;
+  prixUnitaire: number | null;
+  valeurTotale: 0;
+  depotId: Types.ObjectId | 'N/A';
+  depot: string;
+  depotAdresse: string;
+  detentaire: string;
+  detentaireId: Types.ObjectId | string | null;
+  ayantDroit: string;
+  ayantDroitId: Types.ObjectId | null;
+  dateCreation?: Date;
+  dateModification?: Date;
+  isActive: true;
+  offerId?: Types.ObjectId;
+  contrepartieId?: Types.ObjectId | null;
+  contrepartieName?: string | null;
+  tauxEchange?: number;
+}
 
 /**
  * Structure d'un mouvement dans le grand livre
@@ -57,6 +141,8 @@ export class LedgerDisplayService {
     @InjectModel(User.name)
     private readonly userModel: Model<UserDocument>,
     private readonly exportService: ExportService,
+    @InjectModel(ExchangeOffer.name)
+    private readonly offerModel?: Model<ExchangeOfferDocument>,
   ) {}
 
   /**
@@ -1083,10 +1169,20 @@ export class LedgerDisplayService {
         isActive: true,
       }));
 
-    // 2. Récupérer les actifs confirmés
+    // 1ter. Offres d'échange public actives du vendeur : la quantité
+    // détachée apparaît « En vente publique » (retour client 10/12/2026).
+    // 1quater. Échanges privés en attente : « En vente particulier » pour le
+    // côté que l'utilisateur cède.
+    const [publicOfferActifs, pendingEchangePriveActifs] = await Promise.all([
+      this.getPublicOfferLines(userIdObj, search),
+      this.getPendingEchangePriveLines(userIdObj, search),
+    ]);
+
+    // 2. Récupérer les actifs confirmés. Une ligne propre négative (virement
+    // par le détenteur au-delà de sa part) reste visible.
     const filter: any = {
       userId: userIdObj,
-      $or: [{ quantite: { $gt: 0 } }, { quantiteEnAttente: { $gt: 0 } }],
+      $or: [{ quantite: { $ne: 0 } }, { quantiteEnAttente: { $gt: 0 } }],
       isActive: true,
     };
 
@@ -1188,6 +1284,8 @@ export class LedgerDisplayService {
     const merged = [
       ...pendingActifs,
       ...pendingRetraitActifs,
+      ...publicOfferActifs,
+      ...pendingEchangePriveActifs,
       ...formattedActifs,
     ].sort(
       (a, b) =>
@@ -1208,6 +1306,167 @@ export class LedgerDisplayService {
     };
   }
 
+  /** Le produit d'une ligne correspond-il à la recherche (nom ou n° de transaction) ? */
+  private matchesSearch(
+    search: string | undefined,
+    productName?: string,
+    transactionNumber?: string | null,
+  ): boolean {
+    if (!search) return true;
+    const searchLower = search.toLowerCase();
+    return (
+      (productName || '').toLowerCase().includes(searchLower) ||
+      (transactionNumber || '').toLowerCase().includes(searchLower)
+    );
+  }
+
+  /**
+   * Lignes « En vente publique » : une par offre d'échange public active du
+   * vendeur. La quantité est déjà réservée (quantiteEnAttente) sur sa ligne
+   * confirmée, dont le disponible est donc réduit d'autant.
+   */
+  private async getPublicOfferLines(
+    userIdObj: Types.ObjectId,
+    search?: string,
+  ): Promise<ReservedActifLine[]> {
+    if (!this.offerModel) return [];
+    const offers = await this.offerModel
+      .find({ vendeurId: userIdObj, isActive: true, quantiteA: { $gt: 0 } })
+      .sort({ createdAt: -1 })
+      .populate([
+        {
+          path: 'productAId',
+          select: 'productName codeCPC productImage prixUnitaire',
+        },
+        { path: 'productBId', select: 'productName codeCPC' },
+        { path: 'depotAId', select: 'siteName siteAddress' },
+        { path: 'detentaireAId', select: 'userName userFirstname userEmail' },
+        { path: 'vendeurId', select: 'userName userFirstname userEmail' },
+      ])
+      .lean<LeanPublicOffer[]>()
+      .exec();
+
+    return offers
+      .filter((offer) =>
+        this.matchesSearch(search, offer.productAId?.productName),
+      )
+      .map(
+        (offer): ReservedActifLine => ({
+          id: offer._id,
+          ids: [offer._id.toString()],
+          offerId: offer._id,
+          transactionNumber: null,
+          type: 'ECHANGE_PUBLIC',
+          statut: 'EN_VENTE_PUBLIQUE',
+          productId: offer.productAId?._id || 'N/A',
+          productName: offer.productAId?.productName || 'N/A',
+          productCode: offer.productAId?.codeCPC || 'N/A',
+          productImage: offer.productAId?.productImage || null,
+          quantite: offer.quantiteA,
+          quantiteEnAttente: offer.quantiteA,
+          quantiteDisponible: 0,
+          quantiteATransferer: 0,
+          quantiteMaxTransferable: 0,
+          quantiteRestantAVirer: 0,
+          prixUnitaire: offer.productAId?.prixUnitaire ?? null,
+          valeurTotale: 0,
+          contrepartieId: offer.productBId?._id || null,
+          contrepartieName: offer.productBId?.productName || null,
+          tauxEchange: offer.tauxEchange,
+          depotId: offer.depotAId?._id || 'N/A',
+          depot: offer.depotAId?.siteName || 'N/A',
+          depotAdresse: offer.depotAId?.siteAddress || 'N/A',
+          detentaire: offer.detentaireAId?.userEmail || 'N/A',
+          detentaireId: offer.detentaireAId?._id || null,
+          ayantDroit: offer.vendeurId?.userEmail || 'N/A',
+          ayantDroitId: offer.vendeurId?._id || null,
+          dateCreation: offer.createdAt,
+          dateModification: offer.updatedAt,
+          isActive: true,
+        }),
+      );
+  }
+
+  /**
+   * Lignes « En vente particulier » : échanges privés PENDING. L'initiateur
+   * voit le produit A qu'il cède, la contrepartie le produit B qu'elle cède.
+   */
+  private async getPendingEchangePriveLines(
+    userIdObj: Types.ObjectId,
+    search?: string,
+  ): Promise<ReservedActifLine[]> {
+    const transactions = await this.transactionModel
+      .find({
+        type: TransactionType.ECHANGE_PRIVE,
+        status: TransactionStatus.PENDING,
+        isActive: true,
+        $or: [{ initiatorId: userIdObj }, { recipientId: userIdObj }],
+      })
+      .sort({ createdAt: -1 })
+      .populate([
+        {
+          path: 'productId',
+          select: 'productName codeCPC productImage prixUnitaire',
+        },
+        {
+          path: 'contrepartieId',
+          select: 'productName codeCPC productImage prixUnitaire',
+        },
+        { path: 'siteOrigineId', select: 'siteName siteAddress' },
+        { path: 'siteDestinationId', select: 'siteName siteAddress' },
+        { path: 'detentaire', select: 'userName userFirstname userEmail' },
+        { path: 'initiatorId', select: 'userName userFirstname userEmail' },
+        { path: 'recipientId', select: 'userName userFirstname userEmail' },
+      ])
+      .lean<LeanEchangePrive[]>()
+      .exec();
+
+    const userId = userIdObj.toString();
+    return transactions
+      .map((tx): ReservedActifLine => {
+        const isInitiator = tx.initiatorId?._id?.toString() === userId;
+        const meta = tx.metadata ?? {};
+        const product = isInitiator ? tx.productId : tx.contrepartieId;
+        const site = isInitiator ? tx.siteOrigineId : tx.siteDestinationId;
+        const quantite = (isInitiator ? tx.quantite : meta.quantiteB) ?? 0;
+        const owner = isInitiator ? tx.initiatorId : tx.recipientId;
+        return {
+          id: tx._id,
+          ids: [tx._id.toString()],
+          transactionNumber: tx.transactionNumber,
+          type: 'ECHANGE_PRIVE',
+          statut: 'EN_VENTE_PARTICULIER',
+          productId: product?._id || 'N/A',
+          productName: product?.productName || 'N/A',
+          productCode: product?.codeCPC || 'N/A',
+          productImage: product?.productImage || null,
+          quantite,
+          quantiteEnAttente: quantite,
+          quantiteDisponible: 0,
+          quantiteATransferer: 0,
+          quantiteMaxTransferable: 0,
+          quantiteRestantAVirer: 0,
+          prixUnitaire: product?.prixUnitaire ?? null,
+          valeurTotale: 0,
+          depotId: site?._id || 'N/A',
+          depot: site?.siteName || 'N/A',
+          depotAdresse: site?.siteAddress || 'N/A',
+          detentaire: isInitiator ? tx.detentaire?.userEmail || 'N/A' : 'N/A',
+          detentaireId: isInitiator
+            ? tx.detentaire?._id || null
+            : meta.detentaireBId || null,
+          ayantDroit: owner?.userEmail || 'N/A',
+          ayantDroitId: owner?._id || null,
+          dateCreation: tx.createdAt,
+          dateModification: tx.updatedAt,
+          isActive: true,
+        };
+      })
+      .filter((line) =>
+        this.matchesSearch(search, line.productName, line.transactionNumber),
+      );
+  }
+
   /**
    * Fusionne les lignes d'actifs par (productId + depotId + status + type) — mode group=true.
    * Les quantités sont sommées, les ids cumulés, le statut agrégé (PENDING si
@@ -1217,7 +1476,7 @@ export class LedgerDisplayService {
     const grouped = new Map<string, any>();
 
     for (const line of lines) {
-      const key = `${line.productId || 'N/A'}|${line.depotId || 'N/A'}|${line.status || 'N/A'}|${line.type || 'N/A'}`;
+      const key = `${line.productId || 'N/A'}|${line.depotId || 'N/A'}|${line.statut || 'N/A'}|${line.type || 'N/A'}`;
       const q = line.quantite || 0;
       const qAtt = line.quantiteEnAttente || 0;
 

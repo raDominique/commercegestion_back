@@ -19,6 +19,7 @@ import {
   CreateReturnDto,
   CreateInitializationDto,
   CreateVenteDto,
+  CreateEchangePriveDto,
   CreateVirementDroitDto,
   ApproveTransactionDto,
   RejectTransactionDto,
@@ -28,6 +29,7 @@ import {
   BulkCreateReturnDto,
   BulkCreateInitializationDto,
   BulkCreateVenteDto,
+  BulkCreateEchangePriveDto,
   BulkCreateVirementDroitDto,
   BulkApproveTransactionsDto,
   BulkRejectTransactionsDto,
@@ -78,6 +80,11 @@ export interface RightTransferParams {
   fromId: string;
   toId: string;
   quantite: number;
+  /**
+   * Virement de droit : le détenteur qui cède peut virer tout ce qu'il
+   * détient sur le site, sa part propre pouvant devenir négative.
+   */
+  allowHolderOverdraft?: boolean;
 }
 
 /**
@@ -158,6 +165,7 @@ export class TransactionsService {
       toAyantDroitId: toId,
       quantite,
       prixUnitaire: 0,
+      allowHolderOverdraft: params.allowHolderOverdraft,
     });
 
     await this.passifsService.decreasePassifByCreditor(
@@ -823,6 +831,233 @@ export class TransactionsService {
   }
 
   /**
+   * Échange privé de droits (écran « Achat/Vente », cahier des charges §4.3).
+   * L'initiateur (Agent1) cède X de A détenu par detA sur depotA ; la
+   * contrepartie (Agent2) cède Y = X × rapport de B détenu par detB sur
+   * depotB. Les deux quantités sont réservées (« En vente particulier »)
+   * jusqu'à la décision d'Agent2. Aucun mouvement physique.
+   */
+  async createEchangePrive(
+    dto: CreateEchangePriveDto,
+    initiatorId: string,
+  ): Promise<PaginationResult<TransactionDocument>> {
+    if (dto.contrepartieUserId === initiatorId) {
+      throw new BadRequestException(
+        'La contrepartie doit être un autre membre',
+      );
+    }
+    if (dto.productAId === dto.productBId) {
+      throw new BadRequestException(
+        'Le produit de contrepartie doit être différent du produit cédé',
+      );
+    }
+    await this.productService.assertQuantityPrecision(
+      dto.productAId,
+      dto.quantiteA,
+    );
+    const quantiteB = roundToDecimales(
+      dto.quantiteA * dto.rapportEchange,
+      await this.productService.getDecimales(dto.productBId),
+    );
+    if (quantiteB <= 0) {
+      throw new BadRequestException(
+        'Quantité trop faible : la contrepartie arrondie est nulle',
+      );
+    }
+    await this.siteService.assertSiteBelongsTo(dto.depotAId, dto.detentaireAId);
+    await this.siteService.assertSiteBelongsTo(dto.depotBId, dto.detentaireBId);
+
+    const sideA = {
+      ownerId: initiatorId,
+      detentaireId: dto.detentaireAId,
+      depotId: dto.depotAId,
+      productId: dto.productAId,
+      quantite: dto.quantiteA,
+    };
+    const sideB = {
+      ownerId: dto.contrepartieUserId,
+      detentaireId: dto.detentaireBId,
+      depotId: dto.depotBId,
+      productId: dto.productBId,
+      quantite: quantiteB,
+    };
+
+    try {
+      await this.actifsService.reserveRightHeldAt(sideA);
+    } catch (error) {
+      throw new BadRequestException(
+        `Quantité de produit cédé insuffisante : ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    try {
+      await this.actifsService.reserveRightHeldAt(sideB);
+    } catch (error) {
+      await this.actifsService.releaseRightHeldAt(sideA);
+      throw new BadRequestException(
+        `Quantité de contrepartie insuffisante chez la contrepartie : ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    let saved: TransactionDocument;
+    try {
+      saved = await new this.transactionModel({
+        transactionNumber: this.generateTransactionNumber(),
+        type: TransactionType.ECHANGE_PRIVE,
+        status: TransactionStatus.PENDING,
+        initiatorId: new Types.ObjectId(initiatorId),
+        recipientId: new Types.ObjectId(dto.contrepartieUserId),
+        productId: new Types.ObjectId(dto.productAId),
+        siteOrigineId: new Types.ObjectId(dto.depotAId),
+        siteDestinationId: new Types.ObjectId(dto.depotBId),
+        quantite: dto.quantiteA,
+        prixUnitaire: null,
+        contrepartieId: new Types.ObjectId(dto.productBId),
+        rapportEchange: dto.rapportEchange,
+        detentaire: new Types.ObjectId(dto.detentaireAId),
+        ayant_droit: new Types.ObjectId(initiatorId),
+        observations: dto.observations || null,
+        isActive: true,
+        metadata: {
+          quantiteB,
+          productBId: dto.productBId,
+          detentaireBId: dto.detentaireBId,
+          depotBId: dto.depotBId,
+        },
+      }).save();
+    } catch (error) {
+      await this.actifsService.releaseRightHeldAt(sideB);
+      await this.actifsService.releaseRightHeldAt(sideA);
+      throw error;
+    }
+
+    this.sendCreationNotification(saved).catch((error) => {
+      console.error('Failed to send creation notification:', error);
+    });
+
+    return {
+      status: 'success',
+      message:
+        'Échange privé créé avec succès et en attente de validation par la contrepartie',
+      data: [saved],
+      total: 1,
+    };
+  }
+
+  async createEchangePriveBulk(
+    dto: BulkCreateEchangePriveDto,
+    initiatorId: string,
+  ): Promise<BulkResult<TransactionDocument>> {
+    return runBulk(dto.items, async (item) =>
+      this.firstTransaction(await this.createEchangePrive(item, initiatorId)),
+    );
+  }
+
+  /** Les deux côtés d'un échange privé, tels qu'ils ont été réservés. */
+  private echangePriveSides(transaction: TransactionDocument) {
+    const meta = (transaction.metadata ?? {}) as {
+      quantiteB?: number;
+      productBId?: string;
+      detentaireBId?: string;
+      depotBId?: string;
+    };
+    if (!meta.quantiteB || !meta.productBId || !meta.detentaireBId) {
+      throw new BadRequestException(
+        `Échange privé ${transaction.transactionNumber} incomplet (contrepartie manquante)`,
+      );
+    }
+    const agent1 = transaction.initiatorId.toString();
+    const agent2 = transaction.recipientId.toString();
+    return {
+      agent1,
+      agent2,
+      sideA: {
+        ownerId: agent1,
+        detentaireId: transaction.detentaire.toString(),
+        depotId: transaction.siteOrigineId.toString(),
+        productId: transaction.productId.toString(),
+        quantite: transaction.quantite,
+      },
+      sideB: {
+        ownerId: agent2,
+        detentaireId: String(meta.detentaireBId),
+        depotId: String(meta.depotBId ?? transaction.siteDestinationId),
+        productId: String(meta.productBId),
+        quantite: meta.quantiteB,
+      },
+    };
+  }
+
+  /**
+   * Validation d'un échange privé : les réservations sont levées puis les
+   * deux droits changent de main (8 mouvements élémentaires, voir
+   * « Mouvement Echange privé actifs.xlsx »). En cas d'échec sur B, le
+   * transfert de A est inversé et les réservations sont reposées.
+   */
+  private async applyEchangePriveMovements(
+    transaction: TransactionDocument,
+  ): Promise<void> {
+    const { agent1, agent2, sideA, sideB } =
+      this.echangePriveSides(transaction);
+
+    await this.actifsService.releaseRightHeldAt(sideA);
+    await this.actifsService.releaseRightHeldAt(sideB);
+
+    const restoreReservations = async () => {
+      for (const side of [sideA, sideB]) {
+        try {
+          await this.actifsService.reserveRightHeldAt(side);
+        } catch (error) {
+          console.error(
+            `[echange-prive ${transaction.transactionNumber}] Réservation non reposée: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    };
+
+    try {
+      await this.applyRightTransfer({
+        detentaireId: sideA.detentaireId,
+        depotId: sideA.depotId,
+        productId: sideA.productId,
+        fromId: agent1,
+        toId: agent2,
+        quantite: sideA.quantite,
+      });
+    } catch (error) {
+      await restoreReservations();
+      throw error;
+    }
+
+    try {
+      await this.applyRightTransfer({
+        detentaireId: sideB.detentaireId,
+        depotId: sideB.depotId,
+        productId: sideB.productId,
+        fromId: agent2,
+        toId: agent1,
+        quantite: sideB.quantite,
+      });
+    } catch (error) {
+      try {
+        await this.applyRightTransfer({
+          detentaireId: sideA.detentaireId,
+          depotId: sideA.depotId,
+          productId: sideA.productId,
+          fromId: agent2,
+          toId: agent1,
+          quantite: sideA.quantite,
+        });
+      } catch (compensationError) {
+        console.error(
+          `[echange-prive ${transaction.transactionNumber}] Retour du droit sur A impossible: ${compensationError instanceof Error ? compensationError.message : String(compensationError)}`,
+        );
+      }
+      await restoreReservations();
+      throw error;
+    }
+  }
+
+  /**
    * Virement de droit auprès d'un bénéficiaire tiers
    * X (ayant-droit/propriétaire) transfère ses droits sur un dépôt chez Y (détenteur) vers Z.
    * Opération validée immédiatement (pas de mouvement physique).
@@ -837,8 +1072,10 @@ export class TransactionsService {
     );
     const transactionNumber = this.generateTransactionNumber();
 
-    // X doit avoir assez de quantité disponible sur l'actif déposé chez Y au
-    // site indiqué. Le détenteur reste débiteur ; seul le créancier change.
+    // Chez un autre détenteur, X ne peut virer que ses propres droits. Sur
+    // son propre site, toute quantité détenue est virable (retour client du
+    // 10/12/2026) : son solde Actif − Passif peut devenir négatif. Le
+    // détenteur reste débiteur ; seul le créancier change.
     await this.applyRightTransfer({
       detentaireId: dto.detentaireId,
       depotId: dto.siteId,
@@ -846,6 +1083,7 @@ export class TransactionsService {
       fromId: initiatorId,
       toId: dto.beneficiaryId,
       quantite: dto.quantite,
+      allowHolderOverdraft: true,
     });
 
     const transaction = new this.transactionModel({
@@ -921,6 +1159,14 @@ export class TransactionsService {
     return runBulk(dto.items, async (item) =>
       this.firstTransaction(await this.createInitialization(item, userId)),
     );
+  }
+
+  /** Lignes de l'écran « Virement de droit » (voir ActifsService.getVirementSources). */
+  async getVirementSources(
+    userId: string,
+    query: { search?: string; page?: number; limit?: number },
+  ) {
+    return this.actifsService.getVirementSources(userId, query);
   }
 
   async createVirementDroitBulk(
@@ -1366,6 +1612,10 @@ export class TransactionsService {
           );
         }
       }
+    } else if (transaction.type === TransactionType.ECHANGE_PRIVE) {
+      const { sideA, sideB } = this.echangePriveSides(transaction);
+      await this.actifsService.releaseRightHeldAt(sideA);
+      await this.actifsService.releaseRightHeldAt(sideB);
     } else if (transaction.type === TransactionType.VENTE) {
       // Restaurer la quantite du produit chez le vendeur
       await this.actifsService.addOrIncreaseActif(
@@ -1467,6 +1717,9 @@ export class TransactionsService {
         break;
       case TransactionType.VENTE:
         await this.applyVenteMovements(transaction);
+        break;
+      case TransactionType.ECHANGE_PRIVE:
+        await this.applyEchangePriveMovements(transaction);
         break;
     }
   }
@@ -2694,6 +2947,7 @@ export class TransactionsService {
       [TransactionType.INITIALISATION]: 'Initialisation',
       [TransactionType.VIREMENT_DROIT]: 'Virement de droit',
       [TransactionType.ECHANGE]: 'Échange d’actifs',
+      [TransactionType.ECHANGE_PRIVE]: 'Échange privé',
     };
     return labels[type] || (type as string);
   }

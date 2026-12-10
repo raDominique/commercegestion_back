@@ -33,6 +33,26 @@ type HeldLine = Pick<
   'depotId' | 'productId' | 'quantite' | 'quantiteEnAttente'
 >;
 
+/** Ligne d'actif peuplée (lean) lue par l'écran de virement. */
+type VirementLine = {
+  depotId: unknown;
+  productId: unknown;
+  detentaire: unknown;
+  ayant_droit: unknown;
+  quantite: number;
+  quantiteEnAttente?: number;
+  updatedAt: Date;
+};
+
+/** Nom d'un produit peuplé ('' si la référence n'est pas peuplée). */
+const productNameOf = (ref: unknown): string => {
+  const name: unknown =
+    ref && typeof ref === 'object' && 'productName' in ref
+      ? (ref as { productName?: unknown }).productName
+      : undefined;
+  return typeof name === 'string' ? name : '';
+};
+
 @Injectable()
 export class ActifsService {
   constructor(
@@ -195,6 +215,74 @@ export class ActifsService {
 
     actif.quantiteEnAttente += quantite;
     return await actif.save();
+  }
+
+  /**
+   * Réserve `quantite` d'un droit de `ownerId` détenu par `detentaireId` :
+   * sur la ligne du propriétaire et, si la marchandise est chez un tiers, sur
+   * la ligne miroir du détenteur. Si la seconde réservation échoue, la
+   * première est annulée.
+   */
+  async reserveRightHeldAt(params: {
+    ownerId: string;
+    detentaireId: string;
+    depotId: string;
+    productId: string;
+    quantite: number;
+  }): Promise<void> {
+    const { ownerId, detentaireId, depotId, productId, quantite } = params;
+    const actors = { detentaireId, ayantDroitId: ownerId };
+
+    await this.reserveActif(ownerId, depotId, productId, quantite, actors);
+    if (detentaireId === ownerId) return;
+
+    try {
+      await this.reserveActif(
+        detentaireId,
+        depotId,
+        productId,
+        quantite,
+        actors,
+      );
+    } catch (error) {
+      await this.releasePendingActif(
+        ownerId,
+        depotId,
+        productId,
+        quantite,
+        actors,
+      );
+      throw error;
+    }
+  }
+
+  /** Inverse de reserveRightHeldAt. */
+  async releaseRightHeldAt(params: {
+    ownerId: string;
+    detentaireId: string;
+    depotId: string;
+    productId: string;
+    quantite: number;
+  }): Promise<void> {
+    const { ownerId, detentaireId, depotId, productId, quantite } = params;
+    const actors = { detentaireId, ayantDroitId: ownerId };
+
+    await this.releasePendingActif(
+      ownerId,
+      depotId,
+      productId,
+      quantite,
+      actors,
+    );
+    if (detentaireId !== ownerId) {
+      await this.releasePendingActif(
+        detentaireId,
+        depotId,
+        productId,
+        quantite,
+        actors,
+      );
+    }
   }
 
   /**
@@ -392,6 +480,11 @@ export class ActifsService {
    * Cas d'usage: dépôt chez un tiers + virement de droit (propriétaire X -> bénéficiaire Z)
    *
    * Important: ici, l'actif est identifié par (detentaireId=userId, depotId, productId, ayant_droit).
+   *
+   * `allowHolderOverdraft` (virement de droit uniquement) : quand le cédant est
+   * lui-même le détenteur, toute quantité qu'il détient sur ce site est
+   * virable, y compris celle qu'il garde pour d'autres déposants. Sa ligne
+   * propre (solde Actif − Passif) peut alors devenir négative.
    */
   async transferAyantDroitWithinDetentaire(params: {
     detentaireId: string;
@@ -401,6 +494,7 @@ export class ActifsService {
     toAyantDroitId: string;
     quantite: number;
     prixUnitaire?: number;
+    allowHolderOverdraft?: boolean;
   }) {
     const {
       detentaireId,
@@ -410,7 +504,19 @@ export class ActifsService {
       toAyantDroitId,
       quantite,
       prixUnitaire = 0,
+      allowHolderOverdraft = false,
     } = params;
+
+    if (allowHolderOverdraft && fromAyantDroitId === detentaireId) {
+      return this.transferFromHeldStock({
+        detentaireId,
+        depotId,
+        productId,
+        toAyantDroitId,
+        quantite,
+        prixUnitaire,
+      });
+    }
 
     const sourceActifDetenteur = await this.actifModel.findOne({
       userId: new Types.ObjectId(detentaireId),
@@ -494,6 +600,124 @@ export class ActifsService {
           );
 
     return { actifDetenteur, actifBeneficiaire };
+  }
+
+  /**
+   * Virement par le détenteur lui-même : le plafond est la quantité qu'il
+   * détient physiquement sur le site (tous ayants-droit confondus). Sa ligne
+   * propre est diminuée, quitte à devenir négative (elle est alors couverte
+   * par ses autres actifs) ; la marchandise ne bouge pas, seule la ligne
+   * miroir du bénéficiaire apparaît.
+   */
+  private async transferFromHeldStock(params: {
+    detentaireId: string;
+    depotId: string;
+    productId: string;
+    toAyantDroitId: string;
+    quantite: number;
+    prixUnitaire: number;
+  }) {
+    const {
+      detentaireId,
+      depotId,
+      productId,
+      toAyantDroitId,
+      quantite,
+      prixUnitaire,
+    } = params;
+
+    const detenu = await this.heldAvailableQuantity(
+      detentaireId,
+      depotId,
+      productId,
+    );
+    if (detenu < quantite) {
+      throw new NotFoundException(
+        `Quantité détenue insuffisante pour le virement. (Demandé: ${quantite}, Détenu: ${detenu})`,
+      );
+    }
+
+    const holder = new Types.ObjectId(detentaireId);
+    const ownLine = await this.actifModel.findOne({
+      userId: holder,
+      depotId: new Types.ObjectId(depotId),
+      productId: new Types.ObjectId(productId),
+      detentaire: holder,
+      ayant_droit: holder,
+      isActive: true,
+    });
+
+    if (ownLine) {
+      ownLine.quantite -= quantite;
+      if (ownLine.quantite === 0) {
+        ownLine.isActive = false;
+        ownLine.archivedAt = new Date();
+      }
+      await ownLine.save();
+    } else {
+      await new this.actifModel({
+        userId: holder,
+        depotId: new Types.ObjectId(depotId),
+        productId: new Types.ObjectId(productId),
+        quantite: -quantite,
+        prixUnitaire,
+        detentaire: holder,
+        ayant_droit: holder,
+        isActive: true,
+      }).save();
+    }
+
+    const actifDetenteur = await this.addOrIncreaseActif(
+      detentaireId,
+      depotId,
+      productId,
+      quantite,
+      prixUnitaire,
+      detentaireId,
+      toAyantDroitId,
+    );
+    const actifBeneficiaire =
+      toAyantDroitId === detentaireId
+        ? actifDetenteur
+        : await this.addOrIncreaseActif(
+            toAyantDroitId,
+            depotId,
+            productId,
+            quantite,
+            prixUnitaire,
+            detentaireId,
+            toAyantDroitId,
+          );
+
+    return { actifDetenteur, actifBeneficiaire };
+  }
+
+  /**
+   * Quantité disponible détenue physiquement par `detentaireId` sur un site
+   * pour un produit, tous ayants-droit confondus (sa ligne propre, éventuellement
+   * négative, plus les lignes miroirs des déposants).
+   */
+  async heldAvailableQuantity(
+    detentaireId: string,
+    depotId: string,
+    productId: string,
+  ): Promise<number> {
+    const holder = new Types.ObjectId(detentaireId);
+    const lines = await this.actifModel
+      .find({
+        userId: holder,
+        detentaire: holder,
+        depotId: new Types.ObjectId(depotId),
+        productId: new Types.ObjectId(productId),
+        isActive: true,
+      })
+      .select('quantite quantiteEnAttente')
+      .lean<HeldLine[]>()
+      .exec();
+    return lines.reduce(
+      (total, line) => total + line.quantite - (line.quantiteEnAttente ?? 0),
+      0,
+    );
   }
 
   /**
@@ -1229,6 +1453,151 @@ export class ActifsService {
       page,
       limit,
       total: searched.length,
+    };
+  }
+
+  /**
+   * Lignes de l'écran « Virement de droit » : tout ce que l'utilisateur peut
+   * virer.
+   * - Sur ses propres sites : une ligne par (site, produit) avec la quantité
+   *   détenue (tous ayants-droit confondus, entièrement virable) et son solde
+   *   propre Actif − Passif, qui peut être négatif.
+   * - Chez d'autres détenteurs : ses propres droits disponibles.
+   */
+  async getVirementSources(
+    userId: string,
+    query: { search?: string; page?: number; limit?: number },
+  ) {
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.max(1, Number(query.limit) || 10);
+    const me = new Types.ObjectId(userId);
+    const populate = [
+      { path: 'productId' },
+      { path: 'depotId' },
+      { path: 'detentaire' },
+    ];
+
+    const [heldLines, atOthers] = await Promise.all([
+      this.actifModel
+        .find({ userId: me, detentaire: me, isActive: true })
+        .populate(populate)
+        .lean<VirementLine[]>()
+        .exec(),
+      this.actifModel
+        .find({
+          userId: me,
+          ayant_droit: me,
+          detentaire: { $ne: me },
+          isActive: true,
+          $expr: {
+            $gt: [
+              {
+                $subtract: [
+                  '$quantite',
+                  { $ifNull: ['$quantiteEnAttente', 0] },
+                ],
+              },
+              0,
+            ],
+          },
+        })
+        .populate(populate)
+        .lean<VirementLine[]>()
+        .exec(),
+    ]);
+
+    type Row = {
+      key: string;
+      chezAutreMembre: boolean;
+      productId: unknown;
+      siteId: unknown;
+      detentaire: unknown;
+      detentaireId: string;
+      quantiteDetenue: number;
+      soldeActifPassif: number;
+      quantiteMaxVirable: number;
+      updatedAt: Date;
+    };
+
+    const ownSites = new Map<string, Row>();
+    for (const line of heldLines) {
+      const key = pairKey(line.depotId, line.productId);
+      const disponible = line.quantite - (line.quantiteEnAttente ?? 0);
+      const row: Row = ownSites.get(key) ?? {
+        key,
+        chezAutreMembre: false,
+        productId: line.productId,
+        siteId: line.depotId,
+        detentaire: line.detentaire,
+        detentaireId: userId,
+        quantiteDetenue: 0,
+        soldeActifPassif: 0,
+        quantiteMaxVirable: 0,
+        updatedAt: line.updatedAt,
+      };
+      row.quantiteDetenue += disponible;
+      if (idOf(line.ayant_droit) === userId) {
+        row.soldeActifPassif += line.quantite;
+      }
+      if (line.updatedAt > row.updatedAt) row.updatedAt = line.updatedAt;
+      ownSites.set(key, row);
+    }
+
+    const rows: Row[] = [...ownSites.values()]
+      .map((row) => ({
+        ...row,
+        quantiteDetenue: Math.max(0, row.quantiteDetenue),
+        quantiteMaxVirable: Math.max(0, row.quantiteDetenue),
+      }))
+      .filter((row) => row.quantiteDetenue > 0 || row.soldeActifPassif !== 0);
+
+    for (const line of atOthers) {
+      const disponible = line.quantite - (line.quantiteEnAttente ?? 0);
+      rows.push({
+        key: `${idOf(line.detentaire)}|${pairKey(line.depotId, line.productId)}`,
+        chezAutreMembre: true,
+        productId: line.productId,
+        siteId: line.depotId,
+        detentaire: line.detentaire,
+        detentaireId: idOf(line.detentaire),
+        quantiteDetenue: disponible,
+        soldeActifPassif: line.quantite,
+        quantiteMaxVirable: disponible,
+        updatedAt: line.updatedAt,
+      });
+    }
+
+    const searchLower = query.search?.toLowerCase();
+    const filtered = (
+      searchLower
+        ? rows.filter((row) =>
+            productNameOf(row.productId).toLowerCase().includes(searchLower),
+          )
+        : rows
+    ).sort(
+      (a, b) =>
+        new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
+    );
+
+    const skip = (page - 1) * limit;
+    return {
+      status: 'success',
+      message: 'Quantités virables récupérées avec succès',
+      data: filtered.slice(skip, skip + limit).map((row) => ({
+        id: row.key,
+        chezAutreMembre: row.chezAutreMembre,
+        productId: row.productId,
+        siteId: row.siteId,
+        detentaire: row.detentaire,
+        detentaireId: row.detentaireId,
+        quantiteDetenue: row.quantiteDetenue,
+        soldeActifPassif: row.soldeActifPassif,
+        quantiteMaxVirable: row.quantiteMaxVirable,
+        updatedAt: row.updatedAt,
+      })),
+      page,
+      limit,
+      total: filtered.length,
     };
   }
 

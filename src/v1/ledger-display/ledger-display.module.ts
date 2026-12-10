@@ -9,6 +9,10 @@ import {
 import { Actif, ActifSchema } from '../actifs/actifs.schema';
 import { Passif, PassifSchema } from '../passifs/passifs.schema';
 import { User, UserSchema } from '../users/users.schema';
+import {
+  ExchangeOffer,
+  ExchangeOfferSchema,
+} from '../exchange/exchange.schema';
 
 @Module({
   imports: [
@@ -17,6 +21,7 @@ import { User, UserSchema } from '../users/users.schema';
       { name: Actif.name, schema: ActifSchema },
       { name: Passif.name, schema: PassifSchema },
       { name: User.name, schema: UserSchema },
+      { name: ExchangeOffer.name, schema: ExchangeOfferSchema },
     ]),
   ],
   controllers: [LedgerDisplayController],

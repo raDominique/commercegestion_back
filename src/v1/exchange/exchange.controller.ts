@@ -39,7 +39,7 @@ export class ExchangeController {
   @ApiOperation({
     summary: "Créer une offre d'échange",
     description:
-      "Le membre V (vendeur) met en vente un actif A qu'il possède (ayant-droit) et qui est stocké chez un détenteur W, en demandant un produit B en contrepartie.\n\nRègles:\n- Lieux de paiement : `acceptedPaymentLocations` (détenteur + site précis, le site doit appartenir au détenteur) et/ou `acceptedDetenteurBIds` (tous les sites du détenteur). Sans l'un ni l'autre, W est accepté.\n- Le vendeur doit avoir une quantité **disponible** suffisante de A chez W (au dépôt `depotAId`).\n- Cette quantité est **réservée** dès la publication (`quantiteEnAttente`) et libérée au retrait de l'offre.\n- Produit B différent du produit A.",
+      "Le membre V (vendeur) met en vente un actif A qu'il possède (ayant-droit) et qui est stocké chez un détenteur W, en demandant un produit B en contrepartie.\n\nRègles:\n- Détenteurs de contrepartie acceptés : `acceptedPaymentLocations` (détenteur + site précis, le site doit appartenir au détenteur) et/ou `acceptedDetenteurBIds` (tous les sites du détenteur). Sans l'un ni l'autre, W est accepté.\n- Le vendeur doit avoir une quantité **disponible** suffisante de A chez W (au dépôt `depotAId`).\n- Cette quantité est **réservée** dès la publication (`quantiteEnAttente`) et libérée au retrait de l'offre.\n- Produit B différent du produit A.",
   })
   @ApiBody({ type: CreateExchangeOfferDto })
   @ApiResponse({
@@ -98,7 +98,7 @@ export class ExchangeController {
   @ApiOperation({
     summary: "Publier plusieurs offres d'échange en une fois",
     description:
-      "Équivalent du bouton « Ajouter une ligne » : chaque ligne (produit vendu, quantité, détenteur W, dépôt, produit demandé, taux) devient une offre distincte, achetable séparément. Les lieux de paiement (`acceptedPaymentLocations`, `acceptedDetenteurBIds`) sont communs à toutes les lignes. Mêmes règles que `POST /exchange/offers` pour chaque ligne.\n\n**Tout ou rien** : si une ligne est refusée, les lignes déjà publiées sont retirées et leur réservation libérée ; l'erreur indique le numéro de la ligne.\n\nLa réponse contient `publicationId`, commun aux offres créées (filtre `GET /exchange/offers/mine?publicationId=`, retrait groupé `DELETE /exchange/publications/:publicationId`).",
+      "Équivalent du bouton « Ajouter une ligne » : chaque ligne (produit vendu, quantité, détenteur W, dépôt, produit demandé, taux) devient une offre distincte, achetable séparément. Les détenteurs de contrepartie acceptés (`acceptedPaymentLocations`, `acceptedDetenteurBIds`) sont communs à toutes les lignes. Mêmes règles que `POST /exchange/offers` pour chaque ligne.\n\n**Tout ou rien** : si une ligne est refusée, les lignes déjà publiées sont retirées et leur réservation libérée ; l'erreur indique le numéro de la ligne.\n\nLa réponse contient `publicationId`, commun aux offres créées (filtre `GET /exchange/offers/mine?publicationId=`, retrait groupé `DELETE /exchange/publications/:publicationId`).",
   })
   @ApiBody({ type: CreateExchangePublicationDto })
   @ApiResponse({ status: 201, description: 'Offres publiées' })
@@ -237,7 +237,7 @@ export class ExchangeController {
   @ApiOperation({
     summary: "Acheter via une offre d'échange (auto)",
     description:
-      "Le membre X (acheteur) achète une quantité de produit A et paie `quantiteA × tauxEchange` de produit B (arrondi à 6 décimales).\n\nLieu de paiement : `detentaireBId` / `depotBId` facultatifs, à choisir parmi les lieux acceptés par l'offre. Absents, le premier lieu accepté où X a assez de B **disponible** est utilisé.\n\nMouvements (sans déplacement physique) :\n- Droit sur A : V → X chez W. W doit désormais A à X.\n- Droit sur B : X → V chez Y. Y doit désormais B à V.\n- Une transaction `ECHANGE` (APPROVED) est enregistrée ; son numéro est renvoyé et repris dans les notifications.\n\nLa prise de quantité dans l'offre est atomique ; si un transfert échoue, l'achat est entièrement défait.",
+      "Le membre X (acheteur) achète une quantité de produit A et paie `quantiteA × tauxEchange` de produit B (arrondi à 6 décimales).\n\nDétenteur de contrepartie : `detentaireBId` / `depotBId` facultatifs, à choisir parmi les détenteurs acceptés par l'offre. Absents, le premier détenteur accepté où X a assez de B **disponible** est utilisé.\n\nMouvements (sans déplacement physique) :\n- Droit sur A : V → X chez W. W doit désormais A à X.\n- Droit sur B : X → V chez Y. Y doit désormais B à V.\n- Une transaction `ECHANGE` (APPROVED) est enregistrée ; son numéro est renvoyé et repris dans les notifications.\n\nLa prise de quantité dans l'offre est atomique ; si un transfert échoue, l'achat est entièrement défait.",
   })
   @ApiParam({
     name: 'offerId',
@@ -271,7 +271,7 @@ export class ExchangeController {
   @ApiResponse({
     status: 400,
     description:
-      'Achat impossible (quantité plus disponible, contrepartie insuffisante, lieu de paiement non accepté, achat de sa propre offre)',
+      'Achat impossible (quantité plus disponible, contrepartie insuffisante, détenteur de contrepartie non accepté, achat de sa propre offre)',
   })
   @ApiResponse({ status: 404, description: 'Offre introuvable ou inactive' })
   @ApiResponse({ status: 401, description: 'Non authentifié' })
