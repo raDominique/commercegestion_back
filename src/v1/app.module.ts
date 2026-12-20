@@ -23,6 +23,9 @@ import { TenderModule } from './tenders';
 import { MailModule } from 'src/shared/mail/mail.module';
 import { CartModule } from './cart/cart.module';
 import { ConventionModule } from './conventions';
+import { MandatesModule } from './mandates/mandates.module';
+import { CustodyModule } from './custody/custody.module';
+import { DefaultPricesModule } from './default-prices/default-prices.module';
 
 @Module({
   imports: [
@@ -47,6 +50,9 @@ import { ConventionModule } from './conventions';
     MailModule,
     CartModule,
     ConventionModule,
+    MandatesModule,
+    CustodyModule,
+    DefaultPricesModule,
   ],
   controllers: [AppController],
   providers: [AppService, UploadService],
