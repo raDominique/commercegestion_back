@@ -20,6 +20,11 @@ import {
 import { Auth } from '../auth';
 import type { AuthenticatedRequest } from '../auth/interfaces/authenticated-user.interface';
 import { UserAccess } from '../users/users.schema';
+import {
+  type DelegatedRequest,
+  principalOf,
+  RequiresForm,
+} from '../mandates/mandate.guard';
 import { ConventionService } from './convention.service';
 import {
   ConventionListQueryDto,
@@ -73,6 +78,22 @@ Les échéances sont numérotées par date. Si l'initiateur est partie prenante,
     @Query() query: ConventionListQueryDto,
   ) {
     return this.conventionService.findMine(req.user.userId, query);
+  }
+
+  @Get('history')
+  @RequiresForm('F047')
+  @ApiOperation({
+    summary: 'Historique des conventions (F047)',
+    description:
+      'Conventions `TERMINEE` ou `ANNULEE` (refusées comprises) dont je suis initiateur ou partie prenante. Filtre `statut` facultatif, limité à ces deux valeurs. Délégable par mandat (en-tête `X-On-Behalf-Of`).',
+  })
+  @ApiResponse({ status: 200, description: 'Liste paginée' })
+  @ApiResponse({ status: 400, description: 'Statut non terminal' })
+  async findHistory(
+    @Req() req: DelegatedRequest,
+    @Query() query: ConventionListQueryDto,
+  ) {
+    return this.conventionService.findHistory(principalOf(req), query);
   }
 
   @Get('to-sign')

@@ -4,6 +4,7 @@ import {
   BadRequestException,
   ForbiddenException,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -55,6 +56,7 @@ import {
   ExportResult,
 } from '../../shared/export/export.service';
 import { NotificationsService } from '../../shared/notifications/notifications.service';
+import { CustodyPolicyService } from '../custody/custody-policy.service';
 
 /** Position retirable chez un détenteur (retrait intégral). */
 export interface WithdrawablePosition {
@@ -130,6 +132,7 @@ export class TransactionsService {
     private readonly loggers: LoggerService,
     private readonly exportService: ExportService,
     private readonly notificationsService: NotificationsService,
+    @Optional() private readonly custodyPolicy?: CustodyPolicyService,
   ) {}
 
   /**
@@ -238,6 +241,12 @@ export class TransactionsService {
     await this.productService.assertQuantityPrecision(
       createDepositDto.productId,
       createDepositDto.quantite,
+    );
+    // RG-REL-06 : relation de garde active couvrant le produit (si exigée).
+    await this.custodyPolicy?.assertCanDeposit(
+      createDepositDto.ayant_droit,
+      createDepositDto.detentaire,
+      createDepositDto.productId,
     );
 
     const transactionNumber = this.generateTransactionNumber();

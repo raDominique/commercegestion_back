@@ -137,6 +137,26 @@ export class ConventionService {
     return this.paginate(filter, query, 'Mes conventions');
   }
 
+  /**
+   * Historique (F047) : conventions terminées ou annulées (refusées
+   * comprises) dont je suis initiateur ou partie prenante. Lu dans la même
+   * collection que « Mes conventions », filtrée sur les statuts terminaux.
+   */
+  async findHistory(userId: string, query: ConventionListQueryDto) {
+    const me = new Types.ObjectId(userId);
+    const terminal = [ConventionStatut.TERMINEE, ConventionStatut.ANNULEE];
+    if (query.statut && !terminal.includes(query.statut)) {
+      throw new BadRequestException(
+        "L'historique ne contient que les conventions TERMINEE ou ANNULEE",
+      );
+    }
+    const filter: QueryFilter<ConventionDocument> = {
+      $or: [{ initiatorId: me }, { 'parties.userId': me }],
+      statut: query.statut ?? { $in: terminal },
+    };
+    return this.paginate(filter, query, 'Historique des conventions');
+  }
+
   async findToSign(userId: string, query: ConventionListQueryDto) {
     const filter: QueryFilter<ConventionDocument> = {
       statut: ConventionStatut.EN_ATTENTE_SIGNATURES,

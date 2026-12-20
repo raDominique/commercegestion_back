@@ -29,6 +29,9 @@ import { CartModule } from './v1/cart/cart.module';
 import { ExchangeModule } from './v1/exchange/exchange.module';
 import { ConventionModule } from './v1/conventions/convention.module';
 import { MovementsModule } from './v2/movements/movements.module';
+import { MandatesModule } from './v1/mandates/mandates.module';
+import { CustodyModule } from './v1/custody/custody.module';
+import { DefaultPricesModule } from './v1/default-prices/default-prices.module';
 
 @Module({
   imports: [
@@ -88,6 +91,9 @@ import { MovementsModule } from './v2/movements/movements.module';
           { path: 'conventions', module: ConventionModule },
           { path: '', module: MailModule },
           { path: '', module: ExchangeModule },
+          { path: '', module: MandatesModule },
+          { path: '', module: CustodyModule },
+          { path: '', module: DefaultPricesModule },
         ],
       },
       {

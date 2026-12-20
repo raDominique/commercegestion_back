@@ -12,6 +12,7 @@ import { SiteModule } from '../sites/sites.module';
 import { LoggerModule } from 'src/common/logger/logger.module';
 import { MailModule } from 'src/shared/mail/mail.module';
 import { NotificationsModule } from 'src/shared/notifications/notifications.module';
+import { CustodyModule } from '../custody/custody.module';
 
 @Module({
   imports: [
@@ -27,6 +28,7 @@ import { NotificationsModule } from 'src/shared/notifications/notifications.modu
     SiteModule,
     LoggerModule,
     NotificationsModule,
+    CustodyModule,
   ],
   controllers: [TransactionsController],
   providers: [TransactionsService],

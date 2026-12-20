@@ -20,6 +20,10 @@ export enum AuditAction {
   TWO_FA_FAILED = '2FA_FAILED',
   TWO_FA_FORCED_SETUP = '2FA_FORCED_SETUP',
   LOGIN_REMEMBER_ME = 'LOGIN_REMEMBER_ME',
+  /** Un dépositaire consulte le profil d'un déposant (relation de garde). */
+  VIEW_DEPOSITOR_PROFILE = 'VIEW_DEPOSITOR_PROFILE',
+  /** Changement de statut d'une relation de garde ou d'un mandat. */
+  STATUS_CHANGE = 'STATUS_CHANGE',
 }
 
 export enum EntityType {
@@ -27,6 +31,9 @@ export enum EntityType {
   SITE = 'SITE',
   PRODUCT = 'PRODUCT',
   CPC = 'CPC',
+  CUSTODY_RELATIONSHIP = 'CUSTODY_RELATIONSHIP',
+  MANDATE = 'MANDATE',
+  DEFAULT_PRICE = 'DEFAULT_PRICE',
 }
 
 @Schema({ timestamps: { createdAt: 'timestamp', updatedAt: false } })

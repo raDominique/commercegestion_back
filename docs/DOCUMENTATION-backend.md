@@ -192,6 +192,9 @@ flowchart LR
 | `cart` | Panier, commandes, checkout. | `cart.controller.ts`, `cart.schema.ts` |
 | `exchange` | Offres d'échange public (réservation, achat, retrait d'offre). | `exchange.controller.ts`, `exchange.service.ts`, `exchange.schema.ts` |
 | `conventions` | Conventions à terme : signatures, échéances exécutées par le débiteur. | `convention.controller.ts`, `convention.service.ts`, `convention.schema.ts` |
+| `custody` | Relations déposant ↔ dépositaire (F026 → F030) et politique de garde du Dépôt. | `custody.controller.ts`, `custody.service.ts`, `custody-policy.service.ts`, `custody-relationship.schema.ts`, `depositor-profile.ts` |
+| `default-prices` | Mes prix (F038, F039) : prix par défaut qui pré-remplissent les échanges. | `default-prices.controller.ts`, `default-prices.service.ts`, `default-price.schema.ts` |
+| `mandates` | Mandats (F075 → F078), référentiel des parcours Fxxx, garde `MandateGuard` / `@RequiresForm()`. | `mandates.controller.ts`, `mandate.service.ts`, `mandate.guard.ts`, `form-catalog.service.ts`, `form-catalog.seed.ts` |
 | `audit` | Journal d'audit. | `audit.controller.ts`, `audit-log.schema.ts` |
 
 ### 4.3 Modules V2 (`src/v2/`)
@@ -491,9 +494,56 @@ Achat : prise atomique de la quantité dans l'offre (`$inc` conditionnel), libé
 | PATCH | `/api/v1/conventions/:id/sign` | Auth | Signer. À la dernière signature : `ACTIVE`. |
 | PATCH | `/api/v1/conventions/:id/refuse` | Auth | Une partie refuse (`{ motif? }`) : `ANNULEE`. |
 | PATCH | `/api/v1/conventions/:id/cancel` | Auth | L'initiateur annule avant activation : `ANNULEE`. |
+| GET | `/api/v1/conventions/history` | F047 | Historique : conventions `TERMINEE` ou `ANNULEE` (refusées comprises) dont je suis initiateur ou partie. `statut` facultatif limité à ces deux valeurs (400 sinon). Délégable par mandat. |
 | POST | `/api/v1/conventions/:id/echeances/:echeanceId/execute` | Auth | Le **débiteur** exécute une échéance échue : virement de droit de chaque ligne vers le créancier, une transaction `VIREMENT_DROIT` par ligne. Dernière échéance : `TERMINEE`. |
 
 Règles de création : au moins 2 parties prenantes distinctes et confirmées ; pour chaque échéance, débiteur et créancier parmi les parties et différents, site appartenant au détenteur, produits validés, quantités > 0, date non passée. Pas de tâche planifiée : l'exécution est manuelle (voir §9.7).
+
+### 5.21 Relations de garde (`/api/v1/custody-relationships`)
+
+Une relation orientée **déposant → dépositaire** se demande avant tout apport. Elle ne crée aucune écriture et ne touche aucun solde. Une fois `ACTIVE`, elle autorise les Dépôts des produits de son périmètre.
+
+| Méthode | Route | Accès | Description |
+|---|---|---|---|
+| POST | `/api/v1/custody-relationships` | Auth (F026) | Demande : `{ custodianId \| custodianEmail, scopeMode: ALL\|INCLUDE\|EXCLUDE, productIds?, sharingLevel: MINIMAL\|EXTENDED\|FULL, shareSponsors?, consent: true, message? }` → `PENDING`. 409 si une relation `PENDING`/`ACTIVE` existe déjà pour ce couple. |
+| GET | `/api/v1/custody-relationships` | Auth | `role=depositor` (défaut, F027) ou `role=custodian` (F030) ; `status=PENDING` pour les demandes entrantes (F028). Paginé. |
+| GET | `/api/v1/custody-relationships/:id` | Auth | Détail (déposant ou dépositaire ; 404 sinon). |
+| GET | `/api/v1/custody-relationships/:id/depositor-profile` | Auth | Profil du déposant vu par le dépositaire, filtré selon le niveau de partage. Chaque lecture est journalisée (`VIEW_DEPOSITOR_PROFILE`). |
+| PATCH | `/api/v1/custody-relationships/:id/accept` | Auth (F029) | Dépositaire : `PENDING → ACTIVE`. |
+| PATCH | `/api/v1/custody-relationships/:id/reject` | Auth (F029) | Dépositaire : `PENDING → REJECTED` (`{ motif? }`). |
+| PATCH | `/api/v1/custody-relationships/:id/cancel` | Auth | Déposant : `PENDING → CANCELLED`. |
+| PATCH | `/api/v1/custody-relationships/:id/terminate` | Auth | L'un ou l'autre : `ACTIVE → TERMINATED`. 409 (`RELATIONSHIP_HAS_BALANCES`) tant que le déposant a des actifs chez le dépositaire. |
+
+Transitions invalides : 409 avec `code` (`RELATIONSHIP_NOT_PENDING`, `RELATIONSHIP_NOT_ACTIVE`). Relation d'un autre membre : 404.
+
+**Politique de garde du Dépôt (RG-REL-06)** : `POST /transactions/deposit` vérifie, quand `CUSTODY_RELATIONSHIP_REQUIRED=true`, qu'une relation `ACTIVE` lie l'ayant droit au détenteur et couvre le produit (403 sinon). Un dépôt sur ses propres sites n'est jamais concerné. La variable est désactivée par défaut, le temps de formaliser les relations des dépôts existants.
+
+### 5.22 Mes prix (`/api/v1/default-prices`)
+
+| Méthode | Route | Accès | Description |
+|---|---|---|---|
+| PUT | `/api/v1/default-prices` | F038 | Crée ou remplace le prix de la clé (membre, produit, détenteur, site) : `{ productId, detentaireId, siteId, counterProductId, rate }`. Produits validés et différents, site du détenteur. |
+| GET | `/api/v1/default-prices` | F039 | Mes prix, filtres `productId`, `detentaireId`, `siteId` facultatifs (avec les trois : le prix à pré-remplir). |
+| DELETE | `/api/v1/default-prices/:id` | F038 | Supprime un de mes prix. |
+
+Le prix n'est qu'une suggestion : l'échange retient toujours le taux saisi dans la transaction.
+
+### 5.23 Mandats et parcours (`/api/v1/mandates`, `/api/v1/forms`)
+
+| Méthode | Route | Accès | Description |
+|---|---|---|---|
+| GET | `/api/v1/forms` | Auth | Référentiel Fxxx (`code`, `label`, `module`, `connected`, `delegable`). `all=true` pour inclure les non raccordés. |
+| POST | `/api/v1/mandates` | Auth (F075) | `{ agentId \| agentEmail, name, note?, endsAt?, permissions: ['F038', …], allowedCounterpartyIds? }` → mandat `SUSPENDED`. Parcours raccordés et délégables uniquement. |
+| GET | `/api/v1/mandates` | Auth | `role=principal` (défaut, F076) ou `role=agent` (F077), `status` facultatif. |
+| GET | `/api/v1/mandates/notifications` | Auth (F078) | Événements des mandats reçus, du plus récent au plus ancien. |
+| GET | `/api/v1/mandates/:id` | Auth | Détail (mandant ou agent ; 404 sinon). |
+| PATCH | `/api/v1/mandates/:id/activate` | Auth | Mandant : `SUSPENDED → ACTIVE` (409 si la date de fin est atteinte). |
+| PATCH | `/api/v1/mandates/:id/suspend` | Auth | Mandant : `ACTIVE → SUSPENDED`, effet immédiat. |
+| PATCH | `/api/v1/mandates/:id/revoke` | Auth | Mandant : `SUSPENDED\|ACTIVE → REVOKED`. |
+
+**Agir par mandat** : sur une route décorée `@RequiresForm('Fxxx')`, l'agent ajoute l'en-tête `X-On-Behalf-Of: <id du mandant>`. `MandateGuard` vérifie, à chaque requête, que le parcours est raccordé et délégable, et qu'un mandat `ACTIVE`, non expiré, le contient (403 sinon). Le service agit alors pour `principalOf(req)`. Routes raccordées à ce jour : `default-prices` (F038, F039) et `conventions/history` (F047). Pour en raccorder une autre, remplacer `@Auth()` par `@RequiresForm('Fxxx')` et passer `principalOf(req)` au service à la place de `req.user.userId`.
+
+Le référentiel est initialisé au démarrage depuis `form-catalog.seed.ts` (insertion des codes absents seulement : une modification en base n'est pas écrasée). Non délégables : F008, F062 (profil), F026 (consentement), F075 → F078 (mandats).
 
 ---
 
@@ -657,13 +707,26 @@ Index composites : `{transactionNumber,status}`, `{initiatorId,type}`, `{recipie
 - `activatedAt`, `completedAt`, `cancelledAt`, `cancelledBy`, `motifAnnulation`.
 - Index `{'parties.userId', statut, createdAt}` et `{initiatorId, createdAt}`.
 
+### 7.17 ter CustodyRelationship (`custody/custody-relationship.schema.ts`) → `custodyrelationships`
+
+`depositorId`, `custodianId` (→ User, indexés), `scopeMode` (`ALL|INCLUDE|EXCLUDE`), `scopeProductIds` (→ Product[]), `consents` (`[{ givenAt, textVersion, sharingLevel, shareSponsors }]`, ajout seul), `message`, `attachments`, `status` (`PENDING|ACTIVE|REJECTED|CANCELLED|SUSPENDED|TERMINATED`), `decidedAt`, `decidedBy`, `motif`. Index unique partiel `{depositorId, custodianId}` sur `status ∈ {PENDING, ACTIVE}`. `optimisticConcurrency`.
+
+### 7.17 quater DefaultPrice (`default-prices/default-price.schema.ts`) → `defaultprices`
+
+`ownerId`, `productId`, `detentaireId`, `siteId`, `counterProductId`, `rate` (Number > 0). Index unique `{ownerId, productId, detentaireId, siteId}`.
+
+### 7.17 quinquies Mandate (`mandates/mandate.schema.ts`) → `mandates` ; FormCatalog → `formcatalog`
+
+- Mandate : `principalId`, `agentId` (→ User), `name`, `note`, `permissions` (codes Fxxx), `allowedCounterpartyIds` (→ User[]), `endsAt` (UTC, null = sans échéance), `status` (`SUSPENDED|ACTIVE|EXPIRED|REVOKED`, défaut `SUSPENDED`), `events` (`[{ type, at, by }]`). Index `{agentId, principalId, status}`. `optimisticConcurrency`.
+- FormCatalog : `code` (unique), `label`, `module`, `connected`, `delegable`.
+
 ### 7.18 MailJob (`mail/schemas/mail-job.schema.ts`) → `mail_queue` (explicite)
 
 `to` (indexé), `subject`, `template`, `context`, `status` (`pending|sending|sent|failed`), `attempts` (`0`), `maxRetries` (`3`), `lastError`, `nextAttemptAt` (indexé), `sentAt`. Index composite `{status, nextAttemptAt}`.
 
 ### 7.19 Récapitulatif des collections
 
-`users`, `userverificationtokens`, `refreshtokens`, `auditlogs`, `sites`, `products`, `cpcproducts`, `actifs`, `passifs`, `stockmovements`, `transactions`, `notifications`, `shopavailables`, `carts`, `orders`, `tenders`, `bids`, `exchangeoffers`, `conventions`, `mail_queue`.
+`users`, `userverificationtokens`, `refreshtokens`, `auditlogs`, `sites`, `products`, `cpcproducts`, `actifs`, `passifs`, `stockmovements`, `transactions`, `notifications`, `shopavailables`, `carts`, `orders`, `tenders`, `bids`, `exchangeoffers`, `conventions`, `custodyrelationships`, `defaultprices`, `mandates`, `formcatalog`, `mail_queue`.
 
 ---
 
@@ -948,6 +1011,7 @@ Créer un fichier `.env` à la racine (modèle : `.env.example`).
 | `MINIO_ENDPOINT` / `MINIO_PORT` / `MINIO_SSL` | Connexion MinIO. | `localhost` / `9000` / `false` |
 | `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` / `MINIO_BUCKET` | Identifiants et bucket MinIO. | `minioadmin` / `...` / `commercegestion-uploads` |
 | `ADMIN_EMAIL` | Email d'alerte admin. | `admin@example.com` |
+| `CUSTODY_RELATIONSHIP_REQUIRED` | `true` : un Dépôt chez un autre membre exige une relation de garde active couvrant le produit (§5.21). | `false` |
 | `CORS_ALLOWLIST` | Origines autorisées (séparées par virgule). | `http://localhost:3000,https://commercegestion.com` |
 | `SUPERADMIN_EMAIL` / `SUPERADMIN_PASSWORD` | Compte super-admin (seeder, dev). | `superadmin@commercegestion.com` / `...` |
 
